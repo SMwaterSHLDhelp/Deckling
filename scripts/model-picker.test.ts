@@ -11,10 +11,19 @@ const qam = readFileSync(new URL("../src/chat/ChatPanel.tsx", import.meta.url), 
 assert.equal(qam.includes("Stop AI Control"), true);
 assert.equal(qam.includes("Taking photo"), true);
 assert.equal(qam.includes("Look at my screen"), true);
-assert.equal(qam.includes("DeckDropdown"), true);
+assert.equal(qam.includes("Push to talk"), true);
+assert.equal(qam.includes("Settings"), true);
+assert.equal(qam.includes("DeckDropdown"), false);
+assert.equal(qam.includes("Refresh models"), false);
+assert.equal(qam.includes("AI game control: on"), false);
+assert.equal(qam.includes("AI game control is off"), false);
+assert.equal(qam.includes("Opens the on-screen keyboard"), false);
+assert.equal(qam.includes("Working on your message"), false);
+assert.equal(qam.includes("Stop listening"), false);
 
 const settings = readFileSync(new URL("../src/settings/SettingsPage.tsx", import.meta.url), "utf8");
 assert.equal(settings.includes("Game control"), true);
 assert.equal(settings.includes("AI game control: off"), true);
+assert.equal(settings.includes("DeckDropdown"), true);
 
 console.log("model picker and qam check passed");
