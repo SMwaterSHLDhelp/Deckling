@@ -8,6 +8,9 @@ Move items from **Unreleased** into a version section before tagging. The releas
 
 ### Fixed
 
+- Wake word no longer reports `wake worker exited -9` after an intentional stop, settings restart, pause, push to talk, or Test wake word. Those paths send SIGKILL to the listen worker, and the listen loop treated the resulting empty stdout as a crash. rc.23 made that easy to hit: changing the phrase, microphone, or sensitivity restarts listening, and Test wake word kills the current worker. Each listen cycle now tracks stop intent and only reaps its own processes, so a restart cannot kill the next worker or surface the kill as an error.
+- The wake worker loads only the selected wake-word model plus the two feature models, caps OpenMP/onnxruntime threads at 1, and turns off the CPU memory arena when it creates session options. Unexpected SIGKILL exits now say whether they happened during startup or listening and include the last stderr lines.
+- After a wake word, Deckling keeps the same microphone capture open and records the command from that stream, then starts listening again. The Settings input-level meter no longer opens a second `parec`/`pw-record` while wake listening, recording, or a wake test already owns the mic. That second capture, plus killing and reopening the device after every trigger, made the mic intermittent after the first successful wake.
 - Quick Access actions use native Decky `ButtonItem` rows inside `PanelSection` again, with Steam padding and the controller focus highlight on Send, Look at my screen, Push to talk, New chat, Chats, and Settings.
 
 ## [0.1.0-rc.23] - 2026-12-21

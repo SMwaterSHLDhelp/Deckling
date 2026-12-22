@@ -22,6 +22,7 @@ from ai_assistant.hearing import (
     HearingEngine,
     _read_until_silence,
     classify_phrase,
+    describe_worker_exit,
     start_stderr_drain,
     threshold_for,
     worker_error_text,
@@ -424,6 +425,11 @@ def test_wake_process_env_drops_decky_library_path(tmp_path, monkeypatch) -> Non
     assert '["CPUExecutionProvider"]' in worker
     assert 'kwargs["providers"] = cpu' in worker
     assert 'kwargs.setdefault("providers"' not in worker
+    assert 'os.environ[_thread_env] = "1"' in worker
+    assert "enable_cpu_mem_arena" in worker
+    assert 'wanted = {"melspectrogram.onnx", "embedding_model.onnx", os.path.basename(path)}' in worker
+    assert seen[1]["OMP_NUM_THREADS"] == "1"
+    assert seen[1]["OPENBLAS_NUM_THREADS"] == "1"
 
 
 def test_loader_log_line_is_not_a_wake(tmp_path) -> None:
@@ -488,6 +494,9 @@ def test_post_wake_failure_is_isolated_and_recorded(tmp_path) -> None:
         python="/usr/bin/python3",
     )
     engine.update({"wake_enabled": True})
+    engine._chime = lambda: None  # type: ignore[method-assign]
+    engine._done_chime = lambda: None  # type: ignore[method-assign]
+    engine._record_held = lambda: b"\x00\x10" * 800  # type: ignore[method-assign]
     engine._utterance_isolated()
     assert engine._busy is False
     assert any("audioop" in str(item.get("message") or "") for item in notes)
@@ -849,3 +858,296 @@ def test_wake_test_does_not_surface_a_cuda_warning_when_the_worker_exits_cleanly
     joined = " ".join(str(item.get("message") or "") for item in notes)
     assert "CUDAExecutionProvider" not in joined
     assert "UserWarning" not in joined
+
+
+class _BlockingStdout:
+    def __init__(self) -> None:
+        self._closed = threading.Event()
+
+    def readline(self) -> bytes:
+        self._closed.wait(5)
+        return b""
+
+    def read(self, count: int = -1) -> bytes:
+        self._closed.wait(5)
+        return b""
+
+    def close(self) -> None:
+        self._closed.set()
+
+
+class _KillableProc:
+    def __init__(self, stdout=None, stderr: bytes = b"", returncode: int | None = None) -> None:
+        self.stdout = stdout if stdout is not None else _BlockingStdout()
+        self.stderr = io.BytesIO(stderr)
+        self.returncode = returncode
+        self.pid = 1
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def kill(self) -> None:
+        self.returncode = -9
+        closer = getattr(self.stdout, "close", None)
+        if callable(closer):
+            closer()
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0 if self.returncode is None else self.returncode
+
+
+def _errors(notes: list[dict]) -> list[str]:
+    return [str(item.get("message") or "") for item in notes if item.get("phase") == "error"]
+
+
+def test_intentional_stop_does_not_surface_sigkill(tmp_path) -> None:
+    notes: list[dict] = []
+    created: list[_KillableProc] = []
+
+    def popen(argv, **kwargs):
+        proc = _KillableProc()
+        created.append(proc)
+        return proc
+
+    engine = _engine(tmp_path, popen=popen, which=_which("parec"), notify=notes.append, python=sys.executable)
+    engine.update({"wake_enabled": True})
+    finished = threading.Event()
+
+    def run() -> None:
+        engine._listen_once()
+        finished.set()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    for _ in range(50):
+        if len(created) >= 2:
+            break
+        threading.Event().wait(0.02)
+    engine.stop()
+    assert finished.wait(3)
+    assert _errors(notes) == []
+    assert engine._last_failure == ""
+
+
+def test_wake_test_does_not_surface_sigkill_from_the_listen_worker(tmp_path) -> None:
+    notes: list[dict] = []
+    created: list[_KillableProc] = []
+
+    def popen(argv, **kwargs):
+        proc = _KillableProc(stdout=_BlockingStdout() if len(created) % 2 else io.BytesIO(b""))
+        created.append(proc)
+        return proc
+
+    engine = _engine(tmp_path, popen=popen, which=_which("parec"), notify=notes.append, python=sys.executable)
+    engine.update({"wake_enabled": True})
+    _write_wake_model(engine)
+    finished = threading.Event()
+
+    def run() -> None:
+        engine._listen_once()
+        finished.set()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    for _ in range(50):
+        if len(created) >= 2:
+            break
+        threading.Event().wait(0.02)
+    engine.start_wake_test()
+    assert finished.wait(3)
+    threading.Event().wait(0.2)
+    engine.stop_wake_test()
+    messages = _errors(notes)
+    assert messages == []
+    assert all("exited -9" not in message for message in messages)
+    assert engine._last_failure == ""
+
+
+def test_settings_restart_does_not_surface_sigkill(tmp_path) -> None:
+    notes: list[dict] = []
+    created: list[_KillableProc] = []
+
+    def popen(argv, **kwargs):
+        proc = _KillableProc()
+        created.append(proc)
+        return proc
+
+    engine = _engine(tmp_path, popen=popen, which=_which("parec"), notify=notes.append, python=sys.executable)
+    engine.autostart = True
+    engine.install = lambda: engine.public()  # type: ignore[method-assign]
+    engine.update({"wake_enabled": True, "wake_model": "hey_jarvis"})
+    for _ in range(50):
+        if len(created) >= 2:
+            break
+        threading.Event().wait(0.02)
+    engine.update({"wake_model": "alexa"})
+    threading.Event().wait(0.3)
+    engine.stop()
+    assert _errors(notes) == []
+    assert engine.public()["wake_model"] == "alexa"
+
+
+def test_pause_does_not_surface_sigkill(tmp_path) -> None:
+    notes: list[dict] = []
+    created: list[_KillableProc] = []
+
+    def popen(argv, **kwargs):
+        proc = _KillableProc()
+        created.append(proc)
+        return proc
+
+    engine = _engine(tmp_path, popen=popen, which=_which("parec"), notify=notes.append, python=sys.executable)
+    engine.update({"wake_enabled": True, "battery_saver": True})
+    engine._phase = "listening"
+    finished = threading.Event()
+
+    def run() -> None:
+        engine._listen_once()
+        finished.set()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    for _ in range(50):
+        if len(created) >= 2:
+            break
+        threading.Event().wait(0.02)
+    engine.set_activity(True, False)
+    assert finished.wait(3)
+    assert _errors(notes) == []
+
+
+def test_unexpected_sigkill_explains_oom_and_phase(tmp_path) -> None:
+    notes: list[dict] = []
+    procs = [
+        _KillableProc(stdout=io.BytesIO(b""), returncode=0),
+        _KillableProc(stdout=io.BytesIO(b'{"ready": true}\n'), stderr=b"", returncode=-9),
+    ]
+
+    def popen(argv, **kwargs):
+        return procs.pop(0)
+
+    engine = _engine(tmp_path, popen=popen, which=_which("parec"), notify=notes.append, python=sys.executable)
+    engine.update({"wake_enabled": True})
+    assert engine._listen_once() is False
+    messages = _errors(notes)
+    assert messages
+    assert any("SIGKILL" in message and "listening" in message for message in messages)
+    assert any("OOM killer" in message or "memory" in message for message in messages)
+    assert all(message != "wake worker exited -9" for message in messages)
+
+
+def test_describe_worker_exit_keeps_crash_tail_and_startup_sigkill() -> None:
+    crash = describe_worker_exit(
+        "Traceback (most recent call last):\nRuntimeError: wake model is unreadable\n",
+        returncode=1,
+        phase="startup",
+    )
+    assert crash == "RuntimeError: wake model is unreadable"
+    killed = describe_worker_exit("", returncode=-9, phase="startup")
+    assert "SIGKILL" in killed
+    assert "startup" in killed
+    assert "wake worker exited -9" not in killed
+    assert describe_worker_exit(CUDA_WARNING, returncode=0) == ""
+
+
+def test_wake_worker_caps_threads_before_importing_onnxruntime() -> None:
+    preamble = WAKE_WORKER.split("def main", 1)[0]
+    script = preamble + "\nimport os\nprint(os.environ['OMP_NUM_THREADS'], os.environ['ORT_NUM_THREADS'])\n"
+    completed = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "1 1"
+    assert WAKE_WORKER.index("OMP_NUM_THREADS") < WAKE_WORKER.index("import numpy")
+    assert "Model()" not in WAKE_WORKER
+    assert "wakeword_model_paths=[path]" in WAKE_WORKER
+    assert "for name in os.listdir(source):\n            if name.endswith(\".onnx\"):" not in WAKE_WORKER
+
+
+def test_mic_level_does_not_open_a_second_capture_while_listening(tmp_path) -> None:
+    opens: list[str] = []
+
+    class Proc:
+        def __init__(self) -> None:
+            self.stdout = io.BytesIO(b'{"wake": true}\n')
+            self.stderr = io.BytesIO(b"")
+            self.stdin = io.BytesIO()
+
+        def kill(self) -> None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    def popen(argv, **kwargs):
+        opens.append(str(argv[0]) if argv else "")
+        return Proc()
+
+    engine = _engine(tmp_path, popen=popen, which=_which("parec"), python=sys.executable)
+    engine.update({"wake_enabled": True})
+    engine._phase = "listening"
+    engine._mic_held = True
+    engine._input_level = 0.42
+    before = len(opens)
+    level = engine.mic_level()
+    assert level["ok"] is True
+    assert level["level"] == 0.42
+    assert level.get("shared") is True
+    assert len(opens) == before
+
+
+def test_wake_keeps_the_same_mic_for_the_command(tmp_path) -> None:
+    captures = {"count": 0}
+
+    class Mic:
+        def __init__(self) -> None:
+            self.stdout = io.BytesIO(_pcm(400, 8000) + _pcm(900, 0))
+            self.stderr = io.BytesIO(b"")
+            self.returncode = 0
+            self.killed = False
+
+        def poll(self) -> int:
+            return self.returncode
+
+        def kill(self) -> None:
+            self.killed = True
+            self.returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            return self.returncode
+
+    class Brain:
+        def __init__(self) -> None:
+            self.stdout = io.BytesIO(b'{"ready": true}\n{"wake": true, "score": 0.9}\n')
+            self.stderr = io.BytesIO(b"")
+            self.stdin = io.BytesIO()
+            self.returncode = 0
+
+        def poll(self) -> int:
+            return self.returncode
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            return self.returncode
+
+    mic = Mic()
+
+    def popen(argv, **kwargs):
+        if argv and "parec" in str(argv[0]):
+            captures["count"] += 1
+            return mic
+        return Brain()
+
+    engine = _engine(tmp_path, popen=popen, which=_which("parec"), python=sys.executable)
+    engine.update({"wake_enabled": True})
+    engine._chime = lambda: None  # type: ignore[method-assign]
+    engine._done_chime = lambda: None  # type: ignore[method-assign]
+    engine.transcribe_file = lambda path: "open the map"  # type: ignore[method-assign]
+    engine._run_voice_worker = lambda wav_path="": {"ok": True, "text": "open the map"}  # type: ignore[method-assign]
+    assert engine._listen_once() is True
+    assert engine._live_mic is mic
+    assert mic.killed is False
+    engine._utterance_isolated()
+    assert captures["count"] == 1
+    assert mic.killed is True
+    assert engine._live_mic is None
