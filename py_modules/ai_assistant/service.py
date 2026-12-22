@@ -580,7 +580,7 @@ class AssistantService:
         results = client.search(text)
         excerpt = ""
         if results:
-            page = client.fetch_page(str(results[0].get("url") or ""))
+            page = client.fetch_page(str(results[0].get("url") or ""), query=text)
             excerpt = " ".join(str(page.get("text") or "").split())[:500]
         if client.last_error and not results:
             return {

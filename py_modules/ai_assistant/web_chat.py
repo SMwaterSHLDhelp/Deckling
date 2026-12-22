@@ -70,10 +70,17 @@ def tool_spec(*, include_web: bool = True, include_screen: bool = False, include
                 },
                 {
                     "name": "fetch_page",
-                    "description": "Read one public page and return its title and text.",
+                    "description": (
+                        "Read one public page and return its title and structured text. "
+                        "Pass query or focus with the fact you need so long wiki pages keep the relevant sections."
+                    ),
                     "parameters": {
                         "type": "object",
-                        "properties": {"url": {"type": "string"}},
+                        "properties": {
+                            "url": {"type": "string"},
+                            "query": {"type": "string"},
+                            "focus": {"type": "string"},
+                        },
                         "required": ["url"],
                     },
                 },
@@ -212,8 +219,13 @@ def run_tool(client: WebClient, name: str, arguments: dict[str, Any]) -> str:
             payload["error"] = client.last_error
         return json.dumps(payload, ensure_ascii=False)[:4000]
     if name == "fetch_page":
-        page = client.fetch_page(str(arguments.get("url") or ""))
-        return json.dumps({"url": page.get("url"), "title": page.get("title"), "text": page.get("text")}, ensure_ascii=False)[:4000]
+        page = client.fetch_page(
+            str(arguments.get("url") or ""),
+            query=str(arguments.get("query") or ""),
+            focus=str(arguments.get("focus") or ""),
+        )
+        payload = {"url": page.get("url"), "title": page.get("title"), "text": page.get("text")}
+        return json.dumps(payload, ensure_ascii=False)[:8000]
     return json.dumps({"error": "Unknown tool"})
 
 
@@ -298,6 +310,7 @@ def iter_with_tools(
     rounds = max(1, int(max_rounds or _MAX_ROUNDS))
 
     pages = {"n": 0}
+    user_focus = _last_user_text(messages)
 
     def execute(name: str, arguments: dict[str, Any]) -> str:
         if name == "look_at_screen":
@@ -319,6 +332,8 @@ def iter_with_tools(
         if name == "fetch_page":
             pages["n"] += 1
             notify(f"reading:{pages['n']}")
+            if user_focus and not str(arguments.get("query") or arguments.get("focus") or "").strip():
+                arguments = {**arguments, "query": user_focus}
         else:
             notify("searching")
         try:
