@@ -6,6 +6,10 @@ Move items from **Unreleased** into a version section before tagging. The releas
 
 ## [Unreleased]
 
+### Fixed
+
+- Quick Access actions use native Decky `ButtonItem` rows inside `PanelSection` again, with Steam padding and the controller focus highlight on Send, Look at my screen, Push to talk, New chat, Chats, and Settings.
+
 ## [0.1.0-rc.23] - 2026-12-21
 
 ### Fixed

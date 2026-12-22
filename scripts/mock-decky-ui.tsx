@@ -5,13 +5,21 @@ export function ButtonItem({
   children,
   onClick,
   disabled,
+  layout,
 }: {
   children?: ReactNode;
   onClick?: () => void;
   disabled?: boolean;
+  layout?: string;
 }) {
   return (
-    <button type="button" disabled={disabled} onClick={onClick}>
+    <button
+      type="button"
+      className="decky-button-item"
+      data-layout={layout || "inline"}
+      disabled={disabled}
+      onClick={onClick}
+    >
       {children}
     </button>
   );
@@ -19,15 +27,15 @@ export function ButtonItem({
 
 export function PanelSection({ title, children }: { title?: string; children?: ReactNode }) {
   return (
-    <section>
-      <h2>{title}</h2>
+    <section className="decky-panel-section">
+      {title ? <h2>{title}</h2> : null}
       {children}
     </section>
   );
 }
 
 export function PanelSectionRow({ children }: { children?: ReactNode }) {
-  return <div>{children}</div>;
+  return <div className="decky-panel-section-row">{children}</div>;
 }
 
 type MountWindow = Window & {
@@ -70,17 +78,36 @@ export function TextField({
 
 export function Focusable({
   children,
+  className,
+  focusClassName,
   onActivate,
   onOKButton,
+  onClick,
 }: {
   children?: ReactNode;
+  className?: string;
+  focusClassName?: string;
   onActivate?: () => void;
   onOKButton?: () => void;
+  onClick?: () => void;
 }) {
   return (
     <div
       tabIndex={0}
+      className={className}
       data-deck-row="1"
+      data-focus-class={focusClassName || ""}
+      onClick={() => onClick?.()}
+      onFocus={(event) => {
+        if (focusClassName) {
+          event.currentTarget.classList.add(focusClassName);
+        }
+      }}
+      onBlur={(event) => {
+        if (focusClassName) {
+          event.currentTarget.classList.remove(focusClassName);
+        }
+      }}
       onKeyDown={(event) => {
         if (event.key !== "Enter") {
           return;
