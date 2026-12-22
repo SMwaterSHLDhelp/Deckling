@@ -42,6 +42,8 @@ jobs:
           node --experimental-strip-types scripts/game-context.test.ts
           node --experimental-strip-types scripts/game-watch.test.ts
           node --experimental-strip-types scripts/page-shell.test.ts
+          node --experimental-strip-types scripts/input-control.test.ts
+          node --experimental-strip-types scripts/model-picker.test.ts
 
       - name: Lint and test the backend
         run: |

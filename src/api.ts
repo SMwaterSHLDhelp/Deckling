@@ -11,6 +11,7 @@ import type {
   SessionSummary,
   ChatSettings,
   VoiceSettings,
+  InputSettings,
 } from "./types";
 
 type SessionResult = OkResult & {
@@ -158,6 +159,9 @@ export const saveContext = deckyCall<
   OkResult & { context?: ContextSettings; game?: NowPlaying | null; suggestions?: string[] }
 >("save_context");
 export const saveWeb = deckyCall<[settings: Record<string, unknown>], OkResult & { web?: WebSettings }>("save_web");
+export const saveInput = deckyCall<[settings: Partial<InputSettings>], OkResult & { input?: InputSettings }>("save_input");
+export const stopInput = deckyCall<[], OkResult & { input?: InputSettings }>("stop_input");
+export const inputStatus = deckyCall<[], OkResult & { input?: InputSettings }>("input_status", true);
 export const testWeb = deckyCall<
   [query?: string],
   OkResult & {

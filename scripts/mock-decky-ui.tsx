@@ -193,8 +193,40 @@ export function SidebarNavigation({
   );
 }
 
-export function DropdownItem() {
-  return null;
+export function DropdownItem({
+  label,
+  rgOptions,
+  selectedOption,
+  onChange,
+  disabled,
+}: {
+  label?: string;
+  rgOptions?: { data: string; label?: string }[];
+  selectedOption?: string;
+  onChange?: (option: { data: string; label?: string }) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <label>
+      {label}
+      <select
+        aria-label={label || "dropdown"}
+        disabled={disabled}
+        value={selectedOption ?? ""}
+        style={{ display: "block", width: "100%", marginTop: "4px" }}
+        onChange={(event) => {
+          const found = (rgOptions || []).find((item) => item.data === event.target.value);
+          onChange?.(found || { data: event.target.value });
+        }}
+      >
+        {(rgOptions || []).map((item) => (
+          <option key={item.data} value={item.data}>
+            {item.label || item.data}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
 }
 
 let modalRoot: Root | null = null;

@@ -1,6 +1,7 @@
 import { addEventListener, removeEventListener } from "@decky/api";
 import { Navigation, PanelSection, PanelSectionRow, TextField } from "@decky/ui";
 import { useEffect, useRef, useState } from "react";
+import { DeckDropdown } from "../DeckDropdown";
 import { DeckRow } from "../DeckRow";
 import {
   cancelOAuth,
@@ -412,11 +413,17 @@ export function ProviderEditor({
           <div>{`Type: ${kind?.label || draft.kind}`}</div>
         </PanelSectionRow>
         {showTypes ? (
-          PROVIDER_KINDS.map((item) => (
-            <DeckRow key={item.kind} layout="below" onClick={() => selectKind(item)}>
-              {item.kind === draft.kind ? `Selected: ${item.label}` : item.label}
-            </DeckRow>
-          ))
+          <DeckDropdown
+            label="Provider type"
+            value={draft.kind}
+            options={PROVIDER_KINDS.map((item) => ({ data: item.kind, label: item.label }))}
+            onChange={(kindId) => {
+              const next = PROVIDER_KINDS.find((item) => item.kind === kindId);
+              if (next) {
+                selectKind(next);
+              }
+            }}
+          />
         ) : (
           <DeckRow layout="below" onClick={() => setShowTypes(true)}>
             Change type

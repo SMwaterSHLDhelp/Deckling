@@ -1,5 +1,6 @@
 import { PanelSection, PanelSectionRow } from "@decky/ui";
 import { retryKitten, saveVoice, testVoice } from "../api";
+import { DeckDropdown } from "../DeckDropdown";
 import { DeckRow } from "../DeckRow";
 import { errorMessage } from "../retry";
 import type { VoiceSettings } from "../types";
@@ -39,42 +40,48 @@ export function VoiceSection({
       <PanelSectionRow>
         <div>Pick an engine. Voice, speed, and the test line show up for that engine only.</div>
       </PanelSectionRow>
-      <DeckRow layout="below" onClick={() => void save({ voice_enabled: false })}>
-        {engine === "off" ? "Spoken replies: off" : "Turn spoken replies off"}
-      </DeckRow>
-      <DeckRow layout="below" onClick={() => void save({ voice_enabled: true, voice_engine: "piper" })}>
-        {engine === "piper" ? "Engine: Piper" : "Use Piper"}
-      </DeckRow>
-      <DeckRow
-        layout="below"
-        onClick={() => void save({ voice_enabled: true, voice_engine: "kittentts" })}
-        description={voice.kitten_error || "Smaller neural voices. Piper stays available if this cannot install."}
-      >
-        {engine === "kittentts" ? "Engine: KittenTTS" : "Use KittenTTS"}
-      </DeckRow>
+      <DeckDropdown
+        label="Spoken replies"
+        value={engine}
+        options={[
+          { data: "off", label: "Off" },
+          { data: "piper", label: "Piper" },
+          { data: "kittentts", label: "KittenTTS" },
+        ]}
+        onChange={(next) => {
+          if (next === "off") {
+            void save({ voice_enabled: false });
+            return;
+          }
+          void save({ voice_enabled: true, voice_engine: next });
+        }}
+        description={
+          engine === "kittentts"
+            ? voice.kitten_error || "Smaller neural voices. Piper stays available if this cannot install."
+            : undefined
+        }
+      />
       {engine === "kittentts" && voice.kitten_error ? (
         <DeckRow layout="below" onClick={() => void retry()}>
           Try KittenTTS again
         </DeckRow>
       ) : null}
-      {engine !== "off"
-        ? voices.map((id) => (
-            <DeckRow
-              key={id}
-              layout="below"
-              onClick={() => void save(voice.voice_engine === "kittentts" ? { kitten_voice: id } : { piper_voice: id })}
-            >
-              {selected === id ? `Voice: ${id}` : id}
-            </DeckRow>
-          ))
-        : null}
-      {engine !== "off"
-        ? SPEEDS.map((speed) => (
-            <DeckRow key={speed} layout="below" onClick={() => void save({ voice_speed: speed })}>
-              {voice.voice_speed === speed ? `Speed: ${speed}` : `Speed ${speed}`}
-            </DeckRow>
-          ))
-        : null}
+      {engine !== "off" ? (
+        <DeckDropdown
+          label="Voice"
+          value={selected}
+          options={voices.map((id) => ({ data: id, label: id }))}
+          onChange={(id) => void save(voice.voice_engine === "kittentts" ? { kitten_voice: id } : { piper_voice: id })}
+        />
+      ) : null}
+      {engine !== "off" ? (
+        <DeckDropdown
+          label="Speed"
+          value={String(voice.voice_speed)}
+          options={SPEEDS.map((speed) => ({ data: String(speed), label: String(speed) }))}
+          onChange={(speed) => void save({ voice_speed: Number(speed) })}
+        />
+      ) : null}
       {engine !== "off" ? (
         <DeckRow layout="below" onClick={() => void test()}>
           Test voice

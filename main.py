@@ -264,6 +264,15 @@ class Plugin:
     async def save_web(self, settings: dict) -> dict:
         return self._call("save_web", settings)
 
+    async def save_input(self, settings: dict) -> dict:
+        return self._call("save_input", settings)
+
+    async def stop_input(self) -> dict:
+        return self._call("stop_input")
+
+    async def input_status(self) -> dict:
+        return self._call("input_status")
+
     async def test_web(self, query: str = "") -> dict:
         return await self._acall("test_web", query)
 

@@ -1,7 +1,6 @@
-import { PanelSectionRow, TextField } from "@decky/ui";
-import { useState } from "react";
+import { PanelSectionRow } from "@decky/ui";
+import { DeckDropdown } from "./DeckDropdown";
 import { DeckRow } from "./DeckRow";
-import { fieldValue } from "./form";
 
 export function ModelPicker({
   label,
@@ -22,50 +21,42 @@ export function ModelPicker({
   error: string;
   visionIds?: string[];
 }) {
-  const [custom, setCustom] = useState(false);
-  const inList = models.includes(value);
-  const showCustom = models.length === 0 || custom || (Boolean(value) && !inList);
+  const options = models.map((id) => ({
+    data: id,
+    label: visionIds?.includes(id) ? `${id} · sees the screen` : id,
+  }));
+  if (value && !models.includes(value)) {
+    options.unshift({
+      data: value,
+      label: visionIds?.includes(value) ? `${value} · sees the screen` : value,
+    });
+  }
   let status = "Save the provider, then Refresh models.";
   if (loading) {
     status = "Loading models…";
   } else if (models.length > 0) {
-    status = "Pick a model from the list.";
+    status = "Pick a model from the list. Vision support is detected automatically.";
+  } else if (error) {
+    status = "The model list did not load. Refresh, then pick from the dropdown.";
   }
   return (
     <>
       <PanelSectionRow>
-        <div>{status}</div>
+        <div style={{ fontSize: "16px" }}>{status}</div>
       </PanelSectionRow>
       {error ? (
         <PanelSectionRow>
           <div style={{ color: "#f2b8b5", whiteSpace: "pre-wrap" }}>{error}</div>
         </PanelSectionRow>
       ) : null}
-      {models.map((id) => {
-        const sees = visionIds?.includes(id) ? " · sees the screen" : "";
-        return (
-          <DeckRow
-            key={id}
-            layout="below"
-            onClick={() => {
-              setCustom(false);
-              onChange(id);
-            }}
-          >
-            {value === id ? `Selected: ${id}${sees}` : `${id}${sees}`}
-          </DeckRow>
-        );
-      })}
-      {models.length > 0 ? (
-        <DeckRow layout="below" onClick={() => setCustom(true)}>
-          Custom model id
-        </DeckRow>
-      ) : null}
-      {showCustom ? (
-        <PanelSectionRow>
-          <TextField label={label} value={value} onChange={(event) => onChange(fieldValue(event))} />
-        </PanelSectionRow>
-      ) : null}
+      <DeckDropdown
+        label={label}
+        value={value}
+        options={options}
+        onChange={onChange}
+        disabled={loading || options.length === 0}
+        description={value && visionIds?.includes(value) ? "This model can see the screen." : undefined}
+      />
       <DeckRow layout="below" onClick={onRefresh}>
         {loading ? "Refreshing models…" : "Refresh models"}
       </DeckRow>

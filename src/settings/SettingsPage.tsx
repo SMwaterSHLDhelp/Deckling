@@ -9,9 +9,11 @@ import {
   saveChats,
   saveContext,
   listModels,
+  saveInput,
   saveSettings,
   saveVoice,
   saveWeb,
+  stopInput,
   subscribeFailures,
   testProvider,
   testScreen,
@@ -24,8 +26,9 @@ import { fieldValue } from "../form";
 import { FirstRun, PRESET_KEY, QUICK_PRESETS, presetBaseUrl } from "../onboarding";
 import { errorMessage, sleep, withRetry } from "../retry";
 import { copyText } from "../steam";
-import type { AppState, ContextSettings, OkResult, PublicProvider, WebSettings } from "../types";
-import { defaultChats, defaultContext, defaultHearing, defaultVoice, defaultWeb } from "../types";
+import type { AppState, ContextSettings, InputSettings, OkResult, PublicProvider, WebSettings } from "../types";
+import { defaultChats, defaultContext, defaultHearing, defaultInput, defaultVoice, defaultWeb } from "../types";
+import { DeckDropdown } from "../DeckDropdown";
 import { ModelPicker } from "../ModelPicker";
 import { SettingsDialog } from "./dialog";
 import { ProviderEditor, blankDraft, draftFromProvider, type Draft } from "./ProviderEditor";
@@ -61,6 +64,7 @@ const emptyState = (): AppState => ({
   suggestions: [],
   web: defaultWeb(),
   chats: defaultChats(),
+  input: defaultInput(),
 });
 
 export function SettingsPage({ layout = "stack" }: { layout?: "stack" | "tabs" }) {
@@ -103,6 +107,7 @@ export function SettingsPage({ layout = "stack" }: { layout?: "stack" | "tabs" }
       suggestions: loaded.suggestions ?? prev.suggestions,
       web: { ...defaultWeb(), ...(loaded.web || prev.web) },
       chats: { ...defaultChats(), ...(loaded.chats || prev.chats) },
+      input: { ...defaultInput(), ...(loaded.input || prev.input) },
     }));
   };
 
@@ -326,10 +331,20 @@ export function SettingsPage({ layout = "stack" }: { layout?: "stack" | "tabs" }
     handle.close = () => opened.Close();
   };
 
-  const cycleSearch = () => {
-    const index = SEARCH_ORDER.indexOf(state.web.provider);
-    const next = SEARCH_ORDER[(index + 1) % SEARCH_ORDER.length];
-    void patchWeb({ provider: next });
+  const patchInput = async (patch: Partial<InputSettings>) => {
+    try {
+      const result = await saveInput(patch);
+      if (result.input) {
+        setState((prev) => ({ ...prev, input: { ...defaultInput(), ...result.input } }));
+      }
+      if (!result.ok) {
+        report(result.error || "Could not save game control");
+        return;
+      }
+      setError("");
+    } catch (err) {
+      report(errorMessage(err, "Could not save game control"));
+    }
   };
 
   const setScreen = async (enabled: boolean) => {
@@ -535,9 +550,12 @@ export function SettingsPage({ layout = "stack" }: { layout?: "stack" | "tabs" }
       </DeckRow>
       {state.web.enabled ? (
         <>
-          <DeckRow layout="below" onClick={cycleSearch}>
-            {`Search: ${SEARCH_LABEL[state.web.provider] || "DuckDuckGo"}`}
-          </DeckRow>
+          <DeckDropdown
+            label="Search"
+            value={state.web.provider}
+            options={SEARCH_ORDER.map((id) => ({ data: id, label: SEARCH_LABEL[id] || id }))}
+            onChange={(provider) => void patchWeb({ provider })}
+          />
           {state.web.provider !== "duckduckgo" ? (
             <DeckRow layout="below" onClick={openSearch}>
               Edit search setup
@@ -615,6 +633,61 @@ export function SettingsPage({ layout = "stack" }: { layout?: "stack" | "tabs" }
     </PanelSection>,
   );
 
+  const controlPage = shell(
+    <PanelSection title="Game control">
+      <PanelSectionRow>
+        <div>
+          Off by default. When you turn this on, Deckling can press buttons on a virtual controller so the AI can play
+          the running game. It only acts when you ask. Stop AI Control, Steam + B, or moving your own controller stops it
+          and releases every button.
+        </div>
+      </PanelSectionRow>
+      <PanelSectionRow>
+        <div style={{ color: state.input.available === false && state.input.enabled ? "#f2b8b5" : undefined }}>
+          {state.input.available === false
+            ? state.input.device_error || "Virtual input is not available on this device yet."
+            : "Virtual controller: ready"}
+        </div>
+      </PanelSectionRow>
+      <DeckRow layout="below" onClick={() => void patchInput({ enabled: !state.input.enabled })}>
+        {state.input.enabled ? "AI game control: on" : "AI game control: off"}
+      </DeckRow>
+      {state.input.enabled ? (
+        <>
+          <DeckRow layout="below" onClick={() => void patchInput({ keyboard_mouse: !state.input.keyboard_mouse })}>
+            {state.input.keyboard_mouse ? "Keyboard and mouse: on" : "Keyboard and mouse: off"}
+          </DeckRow>
+          <DeckDropdown
+            label="Actions per turn"
+            value={String(state.input.max_actions_per_turn)}
+            options={["6", "12", "18", "24"].map((id) => ({ data: id, label: id }))}
+            onChange={(value) => void patchInput({ max_actions_per_turn: Number(value) })}
+          />
+          <DeckDropdown
+            label="Play loop steps"
+            value={String(state.input.max_loop_steps)}
+            options={["4", "8", "12", "16"].map((id) => ({ data: id, label: id }))}
+            onChange={(value) => void patchInput({ max_loop_steps: Number(value) })}
+          />
+          {state.input.active || state.input.loop_running ? (
+            <DeckRow
+              layout="below"
+              onClick={() => {
+                void stopInput().then((result) => {
+                  if (result.input) {
+                    setState((prev) => ({ ...prev, input: { ...defaultInput(), ...result.input } }));
+                  }
+                });
+              }}
+            >
+              Stop AI Control
+            </DeckRow>
+          ) : null}
+        </>
+      ) : null}
+    </PanelSection>,
+  );
+
   const advancedPage = shell(
     <>
       {status}
@@ -644,6 +717,7 @@ export function SettingsPage({ layout = "stack" }: { layout?: "stack" | "tabs" }
           { title: "Voice", content: voicePage },
           { title: "Spoken replies", content: spokenPage },
           { title: "Screen help", content: screenPage },
+          { title: "Game control", content: controlPage },
           { title: "Privacy and Web", content: privacyPage },
           { title: "Chats", content: chatsPage },
           { title: "Advanced", content: advancedPage },
@@ -658,6 +732,7 @@ export function SettingsPage({ layout = "stack" }: { layout?: "stack" | "tabs" }
       {voicePage}
       {spokenPage}
       {screenPage}
+      {controlPage}
       {privacyPage}
       {chatsPage}
       {advancedPage}
@@ -866,18 +941,16 @@ function DefaultsSection({
             <div>No providers yet. Add one, then choose it here.</div>
           </PanelSectionRow>
         ) : (
-          providers.map((item) => (
-            <DeckRow
-              key={item.id}
-              layout="below"
-              onClick={() => {
-                setProviderId(item.id);
-                setModel(item.default_model || model);
-              }}
-            >
-              {providerId === item.id ? `Default: ${item.name}` : `Use ${item.name}`}
-            </DeckRow>
-          ))
+          <DeckDropdown
+            label="Default provider"
+            value={providerId}
+            options={providers.map((item) => ({ data: item.id, label: item.name }))}
+            onChange={(id) => {
+              setProviderId(id);
+              const next = providers.find((item) => item.id === id);
+              setModel(next?.default_model || model);
+            }}
+          />
         )}
         <ModelPicker
           label="Default model"

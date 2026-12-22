@@ -2,6 +2,7 @@ import { addEventListener, removeEventListener } from "@decky/api";
 import { PanelSection, PanelSectionRow } from "@decky/ui";
 import { useEffect, useState } from "react";
 import { getState, listMics, micLevel, saveHearing, stopWakeTest, testWake } from "../api";
+import { DeckDropdown } from "../DeckDropdown";
 import { DeckRow } from "../DeckRow";
 import { errorMessage } from "../retry";
 import type { BackendEvent, HearingSettings } from "../types";
@@ -96,16 +97,12 @@ export function HearingSection({
       <DeckRow layout="below" onClick={() => void save({ wake_enabled: !hearing.wake_enabled })}>
         {hearing.wake_enabled ? "Wake word: on" : "Wake word: off"}
       </DeckRow>
-      <DeckRow layout="below" onClick={() => void save({ mic_source: "" })}>
-        {hearing.mic_source ? `Microphone: ${hearing.mic_source}` : "Microphone: system default"}
-      </DeckRow>
-      {mics.map((mic) => (
-        <DeckRow key={mic.name} layout="below" onClick={() => void save({ mic_source: mic.name })}>
-          {hearing.mic_source === mic.name || (!hearing.mic_source && mic.default)
-            ? `Using ${mic.label}`
-            : mic.label}
-        </DeckRow>
-      ))}
+      <DeckDropdown
+        label="Microphone"
+        value={hearing.mic_source}
+        options={[{ data: "", label: "System default" }, ...mics.map((mic) => ({ data: mic.name, label: mic.label }))]}
+        onChange={(name) => void save({ mic_source: name })}
+      />
       <PanelSectionRow>
         <div>{`Input level ${Math.round(level * 100)}%`}</div>
         <div style={{ height: "8px", background: "#1b2836", borderRadius: "4px", marginTop: "6px" }}>
@@ -153,16 +150,18 @@ export function HearingSection({
               />
             </label>
           </PanelSectionRow>
-          {hearing.wake_models.map((item) => (
-            <DeckRow key={item.id} layout="below" onClick={() => void save({ wake_model: item.id })}>
-              {hearing.wake_model === item.id ? `Wake word: ${item.label}` : item.label}
-            </DeckRow>
-          ))}
-          {hearing.stt_models.map((model) => (
-            <DeckRow key={model} layout="below" onClick={() => void save({ stt_model: model })}>
-              {hearing.stt_model === model ? `Speech model: ${model}` : model}
-            </DeckRow>
-          ))}
+          <DeckDropdown
+            label="Wake word"
+            value={hearing.wake_model}
+            options={hearing.wake_models.map((item) => ({ data: item.id, label: item.label }))}
+            onChange={(id) => void save({ wake_model: id })}
+          />
+          <DeckDropdown
+            label="Speech model"
+            value={hearing.stt_model}
+            options={hearing.stt_models.map((model) => ({ data: model, label: model }))}
+            onChange={(model) => void save({ stt_model: model })}
+          />
           <DeckRow layout="below" onClick={() => void save({ battery_saver: !hearing.battery_saver })}>
             {hearing.battery_saver ? "Pause while a game is running" : "Keep listening during games"}
           </DeckRow>

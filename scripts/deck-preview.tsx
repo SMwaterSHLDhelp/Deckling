@@ -12,7 +12,7 @@ document.body.style.background = "#0e141b";
 document.body.style.color = "#e8eef5";
 document.body.style.fontFamily = '"Motiva Sans", "Segoe UI", sans-serif';
 createRoot(root).render(
-  <div style={{ width: "1280px", minHeight: "800px", padding: "16px 24px" }}>
-    {mode === "chat" ? <ChatPanel /> : <SettingsPage />}
+  <div style={{ width: "100%", maxWidth: "1280px", minHeight: "800px", padding: "16px 24px", boxSizing: "border-box" }}>
+    {mode === "chat" ? <ChatPanel /> : <SettingsPage layout="tabs" />}
   </div>,
 );
