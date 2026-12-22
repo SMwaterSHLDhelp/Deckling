@@ -5,7 +5,39 @@ import { getState, listMics, micLevel, saveHearing, stopWakeTest, testWake } fro
 import { DeckDropdown } from "../DeckDropdown";
 import { DeckRow } from "../DeckRow";
 import { errorMessage } from "../retry";
-import type { BackendEvent, HearingSettings } from "../types";
+import { defaultHearing, type BackendEvent, type HearingSettings } from "../types";
+
+function wakeOptions(hearing: HearingSettings): { data: string; label: string }[] {
+  const models = hearing.wake_models?.length ? hearing.wake_models : defaultHearing().wake_models;
+  return models.map((item) => ({ data: item.id, label: item.label }));
+}
+
+function speechOptions(hearing: HearingSettings): { data: string; label: string }[] {
+  const models = hearing.stt_models?.length ? hearing.stt_models : defaultHearing().stt_models;
+  return models.map((model) => ({ data: model, label: model }));
+}
+
+function listenStatus(hearing: HearingSettings): string {
+  if (!hearing.wake_enabled) {
+    return "Wake word is off. Pick a phrase, then turn listening on.";
+  }
+  if (hearing.wake_error) {
+    return hearing.wake_error;
+  }
+  if (hearing.phase === "listening") {
+    return "Listening for the wake word.";
+  }
+  if (hearing.phase === "paused") {
+    return "Listening is paused.";
+  }
+  if (hearing.phase === "error") {
+    return "Wake word is not running. Check the error below, then test again.";
+  }
+  if (hearing.install_message) {
+    return hearing.install_message;
+  }
+  return "Wake word is on.";
+}
 
 export function HearingSection({
   hearing,
@@ -23,7 +55,7 @@ export function HearingSection({
         onError(result.error || "Could not save listening settings");
         return;
       }
-      onHearing(result.hearing);
+      onHearing({ ...defaultHearing(), ...hearing, ...result.hearing });
     } catch (err) {
       onError(errorMessage(err, "Could not save listening settings"));
     }
@@ -37,6 +69,8 @@ export function HearingSection({
   const [testing, setTesting] = useState(false);
   const progress = Math.round((hearing.install_progress || 0) * 100);
   const installing = Boolean(hearing.install_message) && progress > 0 && progress < 100;
+  const wakeChoices = wakeOptions(hearing);
+  const speechChoices = speechOptions(hearing);
 
   useEffect(() => {
     let cancelled = false;
@@ -82,7 +116,7 @@ export function HearingSection({
     const timer = window.setInterval(() => {
       void getState().then((loaded) => {
         if (loaded.hearing) {
-          onHearing({ ...hearing, ...loaded.hearing });
+          onHearing({ ...defaultHearing(), ...hearing, ...loaded.hearing });
         }
       });
     }, 1000);
@@ -97,6 +131,17 @@ export function HearingSection({
       <DeckRow layout="below" onClick={() => void save({ wake_enabled: !hearing.wake_enabled })}>
         {hearing.wake_enabled ? "Wake word: on" : "Wake word: off"}
       </DeckRow>
+      <PanelSectionRow>
+        <div style={{ color: hearing.wake_error || hearing.phase === "error" ? "#f2b8b5" : undefined }}>{listenStatus(hearing)}</div>
+      </PanelSectionRow>
+      <DeckDropdown
+        label="Wake word"
+        value={hearing.wake_model}
+        options={wakeChoices}
+        onChange={(id) => void save({ wake_model: id })}
+        disabled={wakeChoices.length === 0}
+        description={wakeChoices.length === 0 ? "No wake word models are available." : "Pick the phrase Deckling listens for."}
+      />
       <DeckDropdown
         label="Microphone"
         value={hearing.mic_source}
@@ -151,15 +196,9 @@ export function HearingSection({
             </label>
           </PanelSectionRow>
           <DeckDropdown
-            label="Wake word"
-            value={hearing.wake_model}
-            options={hearing.wake_models.map((item) => ({ data: item.id, label: item.label }))}
-            onChange={(id) => void save({ wake_model: id })}
-          />
-          <DeckDropdown
             label="Speech model"
             value={hearing.stt_model}
-            options={hearing.stt_models.map((model) => ({ data: model, label: model }))}
+            options={speechChoices}
             onChange={(model) => void save({ stt_model: model })}
           />
           <DeckRow layout="below" onClick={() => void save({ battery_saver: !hearing.battery_saver })}>

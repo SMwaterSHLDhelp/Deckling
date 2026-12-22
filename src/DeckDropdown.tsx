@@ -5,6 +5,13 @@ export interface DeckOption {
   label: string;
 }
 
+function optionValue(option: unknown): string {
+  if (option && typeof option === "object" && "data" in option) {
+    return String((option as { data: unknown }).data ?? "");
+  }
+  return String(option ?? "");
+}
+
 /** Steam-native dropdown. Every model and engine picker uses this, never a typed id. */
 export function DeckDropdown({
   label,
@@ -52,7 +59,7 @@ export function DeckDropdown({
       disabled={disabled || options.length === 0}
       rgOptions={options}
       selectedOption={selected}
-      onChange={(option) => onChange(String(option.data))}
+      onChange={(option) => onChange(optionValue(option))}
     />
   );
 }

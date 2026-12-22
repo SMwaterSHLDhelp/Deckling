@@ -6,6 +6,11 @@ Move items from **Unreleased** into a version section before tagging. The releas
 
 ## [Unreleased]
 
+### Fixed
+
+- Voice settings always show a Wake word dropdown with hey jarvis, alexa, hey mycroft, and hey rhasspy. The Steam-style Settings overhaul left that picker behind the on/off switch and replaced the old phrase rows with a dropdown that disappeared when the model list was missing. Choosing a phrase now saves it, and listening restarts with the new model, microphone, or sensitivity.
+- Wake word detection no longer stalls after the worker stderr pipe fills. rc.22 started capturing that pipe so a real crash could be shown, but the listen loop only read stdout. onnxruntime or microphone noise on stderr could block the worker, so saying the wake word did nothing while Look at my screen still worked. The worker also forces `CPUExecutionProvider` even when openWakeWord asks for CUDA first.
+
 ### Changed
 
 - Web lookup now reads wiki, guide, and article pages as structured Markdown. It keeps the main content, infoboxes, headings, lists, data tables, and code blocks, drops navigation and other chrome, and uses the question to keep the relevant sections when a long page is over the excerpt budget.
