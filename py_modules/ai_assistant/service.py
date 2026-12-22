@@ -21,6 +21,7 @@ from .game_context import enrich_store, format_block, normalize_context, prepare
 from .hearing import HearingEngine
 from .http_util import HttpError
 from .imageutil import to_jpeg
+from .input_emulation import InputController, normalize_input, wants_play
 from .oauth import OAuthError
 from .redact import redact
 from .screen import CaptureError, capture_screen, decode_supplied_image
@@ -36,7 +37,7 @@ from .vision import (
 )
 from .voice import SPOKEN_STYLE, VoiceEngine
 from .web import WebClient, normalize_web, public_web
-from .web_chat import TOOL_KINDS, ScreenCapture, ToolsUnsupported, iter_with_tools
+from .web_chat import TOOL_KINDS, GameInput, ScreenCapture, ToolsUnsupported, iter_with_tools
 
 EVENT = "deckling_event"
 _GAME_NAME_LIMIT = 120
@@ -115,6 +116,7 @@ def _state_error(
         "suggestions": [],
         "web": public_web(None),
         "chats": normalize_chats(None),
+        "input": {**normalize_input(None), "available": False, "device_error": "", "active": False, "loop_running": False},
     }
 
 
@@ -129,6 +131,8 @@ def _status_text(phase: str) -> str:
         return "Writing..."
     if phase == "screen":
         return "Looking at your screen..."
+    if phase == "playing":
+        return "Playing the game..."
     return "Thinking..."
 
 
@@ -216,6 +220,11 @@ class AssistantService:
         self._capture_lock = threading.Lock()
         self._game: dict[str, Any] = {}
         self._game_known = False
+        self.input = InputController()
+        try:
+            self.input.configure(normalize_input(self.store.load_config().get("input")))
+        except (OSError, ValueError):
+            self.input.configure(normalize_input(None))
 
     def state(self) -> dict[str, Any]:
         # The catalog is static data. A broken settings or chat file must not hide it.
@@ -259,6 +268,7 @@ class AssistantService:
             "suggestions": suggestions(self._game) if self._game.get("name") else [],
             "web": public_web(config.get("web")),
             "chats": normalize_chats(config.get("chats")),
+            "input": self.input.public(),
         }
 
     def save_provider(self, incoming: dict[str, Any]) -> dict[str, Any]:
@@ -416,6 +426,7 @@ class AssistantService:
         if self._streams:
             return _fail("A response is still streaming")
         self.voice.stop()
+        self.input.begin_turn()
         text = str(content or "").strip()
         game = self._name_for_request(about_game)
         if game and text:
@@ -447,6 +458,7 @@ class AssistantService:
         for request_id, cancel in list(self._streams.items()):
             cancel.set()
             self._streams.pop(request_id, None)
+        self.input.release_all()
 
     def cancel_chat(self, request_id: str) -> dict[str, Any]:
         self.voice.stop()
@@ -454,6 +466,7 @@ class AssistantService:
         if cancel is None:
             return {"ok": True, "message": "Nothing to stop"}
         cancel.set()
+        self.input.stop("Stopped.")
         return {"ok": True}
 
     def _name_for_request(self, hinted: str) -> str:
@@ -515,11 +528,13 @@ class AssistantService:
             **self._session_bits(),
         }
         if key != previous_key:
+            self.input.stop("The game changed.")
             focused = self.store.focus_game(key, label)
             payload["focused"] = True
             payload.update(self._open_session(focused["session"]))
             if new_name and previous_name and new_name != previous_name:
                 payload["notice"] = f"Switched to {new_name}"
+        payload["input"] = self.input.public()
         return payload
 
     def _suggestions(self) -> list[str]:
@@ -531,6 +546,26 @@ class AssistantService:
         if not isinstance(settings, dict):
             raise ValueError("Web lookup settings must be an object")
         return {"ok": True, "web": self.store.update_web(settings)}
+
+    def save_input(self, settings: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(settings, dict):
+            raise ValueError("Game control settings must be an object")
+        saved = self.store.update_input(settings)
+        public = self.input.configure(saved)
+        if saved["enabled"] and not public.get("available"):
+            return {
+                "ok": False,
+                "error": public.get("device_error") or "Virtual input is not available.",
+                "input": public,
+            }
+        return {"ok": True, "input": public}
+
+    def stop_input(self) -> dict[str, Any]:
+        public = self.input.stop("Stopped.")
+        return {"ok": True, "input": public}
+
+    def input_status(self) -> dict[str, Any]:
+        return {"ok": True, "input": self.input.public()}
 
     async def test_web(self, query: str = "") -> dict[str, Any]:
         return await asyncio.to_thread(self._test_web, query)
@@ -708,6 +743,7 @@ class AssistantService:
     ) -> dict[str, Any]:
         self.voice.stop()
         self._cancel_active_streams()
+        self.input.begin_turn()
         if not request_id or len(str(request_id)) > 80:
             raise ValueError("Missing request id")
         enabled = bool(normalize_voice(self.store.load_config().get("voice"))["screen_capture"])
@@ -828,6 +864,14 @@ class AssistantService:
         self._vision_cache[(provider_id, chosen)] = sees
         return {"ok": True, "mode": mode, "detected": status, "label": label, "sees": sees}
 
+    def _offer_input_tool(self, provider: dict[str, Any]) -> bool:
+        public = self.input.public()
+        if not public.get("enabled"):
+            return False
+        if provider.get("kind") not in TOOL_KINDS:
+            return False
+        return True
+
     def _offer_screen_tool(self, provider: dict[str, Any], chosen: str) -> bool:
         if not bool(normalize_voice(self.store.load_config().get("voice"))["screen_capture"]):
             return False
@@ -940,6 +984,7 @@ class AssistantService:
     async def shutdown(self) -> None:
         self.voice.stop()
         self.hearing.stop()
+        self.input.shutdown()
         for cancel in list(self._streams.values()):
             cancel.set()
         for cancel in list(self._oauth_cancel.values()):
@@ -1214,6 +1259,8 @@ class AssistantService:
                 streamed = False
                 try:
                     offer_screen = (not image) and self._offer_screen_tool(provider, chosen)
+                    offer_input = self._offer_input_tool(provider)
+                    play = offer_input and wants_play(question)
 
                     def _announce(message: str) -> None:
                         asyncio.run_coroutine_threadsafe(
@@ -1221,7 +1268,19 @@ class AssistantService:
                         ).result()
 
                     screen = ScreenCapture(lambda _args: self._grab_for_model(_announce)) if offer_screen else None
-                    if (web_client.enabled or screen is not None) and not image and kind_name in TOOL_KINDS:
+                    pad = GameInput(self.input.run) if offer_input else None
+                    if play:
+                        self.input.start_loop()
+                        asyncio.run_coroutine_threadsafe(
+                            self._emit({"type": "input", "phase": "playing", "message": "AI is controlling the game"}),
+                            loop,
+                        ).result()
+                    rounds = None
+                    if play:
+                        rounds = max(3, int(self.input.public().get("max_loop_steps") or 8))
+                    elif offer_input:
+                        rounds = 5
+                    if (web_client.enabled or screen is not None or pad is not None) and not image and kind_name in TOOL_KINDS:
                         try:
                             for delta in iter_with_tools(
                                 provider,
@@ -1232,6 +1291,9 @@ class AssistantService:
                                 _status,
                                 screen,
                                 web_client.enabled,
+                                pad,
+                                rounds,
+                                play,
                             ):
                                 if cancel.is_set():
                                     break
@@ -1254,6 +1316,9 @@ class AssistantService:
                 except Exception as exc:  # noqa: BLE001 - surfaced to the UI as redacted text
                     asyncio.run_coroutine_threadsafe(queue.put(("error", exc)), loop).result()
                 finally:
+                    self.input.release_all()
+                    if self.input.public().get("loop_running"):
+                        self.input.stop("Play loop finished.")
                     asyncio.run_coroutine_threadsafe(queue.put(("end", None)), loop).result()
 
             loop = asyncio.get_running_loop()

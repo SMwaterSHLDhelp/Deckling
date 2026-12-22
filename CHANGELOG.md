@@ -6,6 +6,16 @@ Move items from **Unreleased** into a version section before tagging. The releas
 
 ## [Unreleased]
 
+### Added
+
+- The Quick Access panel is a short Steam-style chat: current game and chat name, provider and model dropdowns, the conversation, Ask, Look at my screen, Voice, New chat, Chats, and Settings. Detailed options stay on the full-screen settings tabs.
+- Every model, provider, voice, microphone, and search picker is a dropdown. Vision support is still detected automatically and marked on the model list.
+- Opt-in AI game control. It is off until you turn it on under Settings, Game control. The AI can then press a virtual controller (and keyboard or mouse if you enable that). The Quick Access panel shows Stop AI Control while it is on. Steam + B, moving your own controller, switching games, Stop, or unloading the plugin releases every held button.
+
+### Changed
+
+- Screen capture still shows Taking photo, and a game switch still says which game Deckling moved to. Those notices now sit in a banner at the top of the Quick Access panel, with a Working on your message banner while a reply is in flight.
+
 ## [0.1.0-rc.19] - 2026-10-04
 
 ### Fixed

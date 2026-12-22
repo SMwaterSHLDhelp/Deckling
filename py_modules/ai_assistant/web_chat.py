@@ -35,6 +35,16 @@ _SCREEN_HINT = (
     "You can call look_at_screen when a screenshot would answer the question. "
     "The app shows a Taking photo banner before it captures, so the shot is never silent."
 )
+_INPUT_HINT = (
+    "You can call game_input to press buttons on a virtual Steam Deck controller. "
+    "Use short actions: press A, tap the D-pad, move a stick, wait, then look_at_screen again. "
+    "Release held buttons when a move is done. Stop if the person asks you to stop."
+)
+_PLAY_HINT = (
+    "The person asked you to play. Look at the screen, send a few game_input actions, look again, "
+    "and keep going until the goal is done, the step limit is reached, or they stop you. "
+    "Say when you are done. Do not hold buttons across turns."
+)
 
 Executor = Callable[[str, dict[str, Any]], str]
 Status = Callable[[str], None]
@@ -44,7 +54,7 @@ class ToolsUnsupported(Exception):
     """The provider rejected the tools field. The caller streams a normal reply instead."""
 
 
-def tool_spec(*, include_web: bool = True, include_screen: bool = False) -> list[dict[str, Any]]:
+def tool_spec(*, include_web: bool = True, include_screen: bool = False, include_input: bool = False) -> list[dict[str, Any]]:
     specs: list[dict[str, Any]] = []
     if include_web:
         specs.extend(
@@ -84,6 +94,35 @@ def tool_spec(*, include_web: bool = True, include_screen: bool = False) -> list
                 },
             }
         )
+    if include_input:
+        specs.append(
+            {
+                "name": "game_input",
+                "description": (
+                    "Send controller actions to the running game. "
+                    "Each action has a type: press, hold, release, dpad, stick, trigger, wait, or release_all. "
+                    "Buttons are a, b, x, y, lb, rb, start, back, ls, rs. "
+                    "A sequence can include several actions. Keyboard and mouse work only when that option is on."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "type": {"type": "string"},
+                        "button": {"type": "string"},
+                        "direction": {"type": "string"},
+                        "stick": {"type": "string"},
+                        "trigger": {"type": "string"},
+                        "x": {"type": "number"},
+                        "y": {"type": "number"},
+                        "value": {"type": "number"},
+                        "hold_ms": {"type": "integer"},
+                        "ms": {"type": "integer"},
+                        "actions": {"type": "array", "items": {"type": "object"}},
+                    },
+                    "required": [],
+                },
+            }
+        )
     return specs
 
 
@@ -103,6 +142,13 @@ class ScreenCapture:
         image = self._image
         self._image = None
         return image
+
+
+class GameInput:
+    """Runs one game_input tool call through the opt-in controller."""
+
+    def __init__(self, run: Callable[[dict[str, Any]], str]) -> None:
+        self.run = run
 
 
 _TOOL_TAG = re.compile(r"<(?:tool_call|function_call)>\s*(.*?)\s*</(?:tool_call|function_call)>", re.I | re.S)
@@ -182,13 +228,22 @@ def _loads(value: Any) -> dict[str, Any]:
 
 
 def _with_hint(
-    messages: list[dict[str, Any]], *, include_web: bool = True, include_screen: bool = False
+    messages: list[dict[str, Any]],
+    *,
+    include_web: bool = True,
+    include_screen: bool = False,
+    include_input: bool = False,
+    play: bool = False,
 ) -> list[dict[str, Any]]:
     parts = []
     if include_web:
         parts.append(_HINT)
     if include_screen:
         parts.append(_SCREEN_HINT)
+    if include_input:
+        parts.append(_INPUT_HINT)
+    if play:
+        parts.append(_PLAY_HINT)
     hint = "\n\n".join(parts)
     copied = [dict(item) for item in messages]
     if not hint:
@@ -219,6 +274,9 @@ def iter_with_tools(
     on_status: Status | None = None,
     screen: ScreenCapture | None = None,
     include_web: bool = True,
+    game_input: GameInput | None = None,
+    max_rounds: int | None = None,
+    play: bool = False,
 ) -> Iterator[str]:
     kind = str(provider.get("kind") or "")
     if kind not in TOOL_KINDS:
@@ -226,10 +284,18 @@ def iter_with_tools(
     if not str(model or "").strip() and kind == "llamacpp":
         model = _llamacpp_default_model(provider)
     include_screen = screen is not None
-    if not include_web and not include_screen:
+    include_input = game_input is not None
+    if not include_web and not include_screen and not include_input:
         raise ToolsUnsupported(kind)
-    prepared = _with_hint(messages, include_web=include_web, include_screen=include_screen)
+    prepared = _with_hint(
+        messages,
+        include_web=include_web,
+        include_screen=include_screen,
+        include_input=include_input,
+        play=play,
+    )
     notify = on_status or (lambda _phase: None)
+    rounds = max(1, int(max_rounds or _MAX_ROUNDS))
 
     pages = {"n": 0}
 
@@ -242,6 +308,14 @@ def iter_with_tools(
                 return screen.run(arguments)
             finally:
                 notify("thinking")
+        if name == "game_input":
+            notify("playing")
+            try:
+                if game_input is None:
+                    return json.dumps({"error": "AI game control is off. Turn it on in settings first."})
+                return game_input.run(arguments)
+            finally:
+                notify("thinking")
         if name == "fetch_page":
             pages["n"] += 1
             notify(f"reading:{pages['n']}")
@@ -252,16 +326,17 @@ def iter_with_tools(
         finally:
             notify("thinking")
 
+    flags = (screen, include_web, include_input, rounds)
     if kind == "anthropic":
-        yield from _anthropic_tools(provider, prepared, model, cancel, execute, screen, include_web)
+        yield from _anthropic_tools(provider, prepared, model, cancel, execute, *flags)
         return
     if kind == "gemini":
-        yield from _gemini_tools(provider, prepared, model, cancel, execute, screen, include_web)
+        yield from _gemini_tools(provider, prepared, model, cancel, execute, *flags)
         return
     if kind == "ollama":
-        yield from _ollama_tools(provider, prepared, model, cancel, execute, screen, include_web)
+        yield from _ollama_tools(provider, prepared, model, cancel, execute, *flags)
         return
-    yield from _openai_tools(provider, prepared, model, cancel, execute, notify, screen, include_web)
+    yield from _openai_tools(provider, prepared, model, cancel, execute, notify, *flags)
 
 
 def _openai_shot(image: bytes) -> dict[str, Any]:
@@ -283,18 +358,20 @@ def _openai_tools(
     notify: Status | None = None,
     screen: ScreenCapture | None = None,
     include_web: bool = True,
+    include_input: bool = False,
+    max_rounds: int = _MAX_ROUNDS,
 ) -> Iterator[str]:
     if provider.get("kind") in {"openai", "hermes", "xai"}:
         require_credentials(provider)
     token_field = "max_completion_tokens" if provider.get("kind") == "openai" else "max_tokens"
-    specs = tool_spec(include_web=include_web, include_screen=screen is not None)
+    specs = tool_spec(include_web=include_web, include_screen=screen is not None, include_input=include_input)
     allowed = {spec["name"] for spec in specs}
     tools = [{"type": "function", "function": spec} for spec in specs]
     working = list(messages)
     url = join_url(_openai_root(provider), "chat/completions")
     timeout = 300 if provider.get("kind") == "xai" else 120
     looked_up = False
-    for _round in range(_MAX_ROUNDS):
+    for _round in range(max_rounds):
         if cancel.is_set():
             return
         body = {
@@ -449,6 +526,8 @@ def _anthropic_tools(
     execute: Executor,
     screen: ScreenCapture | None = None,
     include_web: bool = True,
+    include_input: bool = False,
+    max_rounds: int = _MAX_ROUNDS,
 ) -> Iterator[str]:
     token = require_credentials(provider)
     system = ""
@@ -461,7 +540,7 @@ def _anthropic_tools(
             conv.append({"role": role, "content": str(message.get("content") or "")})
     tools = [
         {"name": spec["name"], "description": spec["description"], "input_schema": spec["parameters"]}
-        for spec in tool_spec(include_web=include_web, include_screen=screen is not None)
+        for spec in tool_spec(include_web=include_web, include_screen=screen is not None, include_input=include_input)
     ]
     headers = {
         "Content-Type": "application/json",
@@ -470,7 +549,7 @@ def _anthropic_tools(
         "Accept": "text/event-stream",
     }
     url = join_url(_base(provider), "v1/messages")
-    for _round in range(_MAX_ROUNDS):
+    for _round in range(max_rounds):
         if cancel.is_set():
             return
         body: dict[str, Any] = {
@@ -576,6 +655,8 @@ def _gemini_tools(
     execute: Executor,
     screen: ScreenCapture | None = None,
     include_web: bool = True,
+    include_input: bool = False,
+    max_rounds: int = _MAX_ROUNDS,
 ) -> Iterator[str]:
     system = ""
     contents: list[dict[str, Any]] = []
@@ -587,11 +668,11 @@ def _gemini_tools(
         contents.append({"role": role, "parts": [{"text": str(message.get("content") or "")}]})
     declarations = [
         {"name": spec["name"], "description": spec["description"], "parameters": spec["parameters"]}
-        for spec in tool_spec(include_web=include_web, include_screen=screen is not None)
+        for spec in tool_spec(include_web=include_web, include_screen=screen is not None, include_input=include_input)
     ]
     safe_model = urllib.parse.quote(model, safe="")
     url = join_url(_base(provider), f"models/{safe_model}:streamGenerateContent?alt=sse")
-    for _round in range(_MAX_ROUNDS):
+    for _round in range(max_rounds):
         if cancel.is_set():
             return
         body: dict[str, Any] = {
@@ -689,14 +770,16 @@ def _ollama_tools(
     execute: Executor,
     screen: ScreenCapture | None = None,
     include_web: bool = True,
+    include_input: bool = False,
+    max_rounds: int = _MAX_ROUNDS,
 ) -> Iterator[str]:
     tools = [
         {"type": "function", "function": spec}
-        for spec in tool_spec(include_web=include_web, include_screen=screen is not None)
+        for spec in tool_spec(include_web=include_web, include_screen=screen is not None, include_input=include_input)
     ]
     working = list(messages)
     url = join_url(_base(provider), "api/chat")
-    for _round in range(_MAX_ROUNDS):
+    for _round in range(max_rounds):
         if cancel.is_set():
             return
         body = {

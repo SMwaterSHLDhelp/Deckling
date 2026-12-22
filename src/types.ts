@@ -183,6 +183,36 @@ export function defaultWeb(): WebSettings {
   };
 }
 
+export interface InputSettings {
+  enabled: boolean;
+  keyboard_mouse: boolean;
+  max_actions_per_turn: number;
+  max_loop_steps: number;
+  hold_ms_max: number;
+  available?: boolean;
+  device_error?: string;
+  active?: boolean;
+  loop_running?: boolean;
+  held?: number;
+  stop_reason?: string;
+}
+
+export function defaultInput(): InputSettings {
+  return {
+    enabled: false,
+    keyboard_mouse: false,
+    max_actions_per_turn: 12,
+    max_loop_steps: 8,
+    hold_ms_max: 2000,
+    available: false,
+    device_error: "",
+    active: false,
+    loop_running: false,
+    held: 0,
+    stop_reason: "",
+  };
+}
+
 export interface AppState {
   catalog: ProviderKindInfo[];
   providers: PublicProvider[];
@@ -199,6 +229,7 @@ export interface AppState {
   suggestions: string[];
   web: WebSettings;
   chats: ChatSettings;
+  input: InputSettings;
 }
 
 export interface ProviderInput {
@@ -235,6 +266,7 @@ export type BackendEvent = {
   action?: string;
   progress?: number;
   score?: number;
+  input?: InputSettings;
 };
 
 export interface OkResult {

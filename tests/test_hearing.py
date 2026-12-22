@@ -520,7 +520,8 @@ def test_frontend_listening_controls_and_no_bundled_models() -> None:
     assert "hey deckling" in settings
     assert "Test wake word" in settings
     assert "Input level" in settings
-    assert "Microphone: system default" in settings
+    assert 'label="Microphone"' in settings
+    assert "System default" in settings
     root = Path(".")
     skipped = {"node_modules", ".git", "dist", "out", ".venv"}
     bundled = []

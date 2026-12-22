@@ -13,6 +13,7 @@ from typing import Any
 from .catalog import get_kind
 from .chats import chat_title, normalize_chats, preview_text, prune_sessions
 from .game_context import normalize_context
+from .input_emulation import normalize_input
 from .web import normalize_web, public_web
 
 _MAX_SESSIONS = 30
@@ -429,6 +430,20 @@ class Store:
             config["web"] = web
             self.save_config(config)
             return public_web(web)
+
+    def update_input(self, patch: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(patch, dict):
+            raise ValueError("Game control settings must be an object")
+        with self._lock:
+            config = self.load_config()
+            settings = normalize_input(config.get("input"))
+            for key in settings:
+                if key in patch:
+                    settings[key] = patch[key]
+            settings = normalize_input(settings)
+            config["input"] = settings
+            self.save_config(config)
+            return settings
 
     def update_hearing(self, patch: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(patch, dict):

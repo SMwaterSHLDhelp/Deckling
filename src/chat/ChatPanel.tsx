@@ -1,38 +1,40 @@
 import { addEventListener, removeEventListener, toaster } from "@decky/api";
-import {
-  ButtonItem,
-  ModalRoot,
-  Navigation,
-  PanelSection,
-  PanelSectionRow,
-  TextField,
-  showModal,
-} from "@decky/ui";
+import { Navigation, PanelSection, PanelSectionRow, TextField } from "@decky/ui";
 import { useEffect, useRef, useState } from "react";
 import {
   cancelChat,
   getState,
   listModels,
   lookAtScreen,
+  newSession,
   pushToTalk,
+  saveInput,
   sendMessage,
   setHearingActivity,
   stopListening,
   stopSpeaking,
 } from "../api";
+import { DeckDropdown } from "../DeckDropdown";
+import { DeckRow } from "../DeckRow";
 import { fieldValue } from "../form";
 import { nextStep } from "../hints";
+import {
+  bindStopChord,
+  emergencyStop,
+  mountControlOverlay,
+  watchManualOverride,
+} from "../inputControl";
+import { inputBanner } from "../inputLogic";
 import { renderMarkdown } from "../markdown";
 import { PRESET_KEY } from "../onboarding";
 import { bindHearingChord, bindSleep } from "../hearing";
-import { ModelPicker } from "../ModelPicker";
 import { errorMessage, sleep, withRetry } from "../retry";
 import { bindScreenChord, prepareScreenCapture, trySteamScreenshot, wantsScreenLook } from "../screenHelp";
 import { GAME_EVENT, syncFocusedGame } from "../gameWatch";
 import { newRequestId, runningGameName } from "../steam";
-import type { AppState, BackendEvent, ChatMessage, ContextSettings, NowPlaying } from "../types";
-import { defaultChats, defaultContext, defaultHearing, defaultVoice, defaultWeb } from "../types";
-import type { SessionResult } from "./ChatList";
+import type { AppState, BackendEvent, ChatMessage, ContextSettings, InputSettings, NowPlaying } from "../types";
+import { defaultChats, defaultContext, defaultHearing, defaultInput, defaultVoice, defaultWeb } from "../types";
+import { ChatList, type SessionResult } from "./ChatList";
 
 type GameSyncDetail = SessionResult & {
   game?: NowPlaying | null;
@@ -62,6 +64,7 @@ const emptyState = (): AppState => ({
   suggestions: [],
   web: defaultWeb(),
   chats: defaultChats(),
+  input: defaultInput(),
 });
 
 export function ChatPanel() {
@@ -80,6 +83,8 @@ export function ChatPanel() {
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [speaking, setSpeaking] = useState(false);
   const [switchNote, setSwitchNote] = useState("");
+  const [capturing, setCapturing] = useState(false);
+  const [chatsOpen, setChatsOpen] = useState(false);
   const speakingRef = useRef(false);
   speakingRef.current = speaking;
   const requestRef = useRef<string | null>(null);
@@ -218,6 +223,15 @@ export function ChatPanel() {
           setError(event.error);
         }
       }
+      if (event.type === "input" && event.input) {
+        setState((prev) => ({ ...prev, input: { ...defaultInput(), ...prev.input, ...event.input } }));
+      }
+      if (event.type === "toast" && event.message === "Taking photo") {
+        setCapturing(true);
+      }
+      if (event.type === "status" && event.message === "Looking at your screen...") {
+        setCapturing(true);
+      }
     });
     return () => removeEventListener("deckling_event", listener);
   }, []);
@@ -247,6 +261,7 @@ export function ChatPanel() {
               suggestions: loaded.suggestions || [],
               web: { ...defaultWeb(), ...(loaded.web || {}) },
               chats: { ...defaultChats(), ...(loaded.chats || {}) },
+              input: { ...defaultInput(), ...(loaded.input || {}) },
             });
             const initial = loaded.default_provider_id || loaded.providers[0]?.id || "";
             setProviderId(initial);
@@ -268,6 +283,7 @@ export function ChatPanel() {
               suggestions: loaded.suggestions || prev.suggestions,
               web: { ...defaultWeb(), ...(loaded.web || prev.web) },
               chats: { ...defaultChats(), ...(loaded.chats || prev.chats) },
+              input: { ...defaultInput(), ...(loaded.input || prev.input) },
             }));
           }
         } catch (err) {
@@ -330,6 +346,9 @@ export function ChatPanel() {
         suggestions: detail.suggestions || [],
         context: detail.context ? { ...defaultContext(), ...detail.context } : prev.context,
         sessions: detail.sessions || prev.sessions,
+        input: (detail as GameSyncDetail & { input?: InputSettings }).input
+          ? { ...defaultInput(), ...(detail as GameSyncDetail & { input?: InputSettings }).input }
+          : prev.input,
       }));
       if (detail.focused && detail.current_session_id && detail.messages) {
         applyOpened(detail);
@@ -391,6 +410,25 @@ export function ChatPanel() {
     bottomRef.current?.scrollIntoView({ block: "nearest" });
   }, [state.messages, streaming]);
 
+  useEffect(() => {
+    if (!streaming) {
+      setCapturing(false);
+    }
+  }, [streaming]);
+
+  const controlLive = Boolean(state.input.active || state.input.loop_running);
+  const banner = capturing ? "Taking photo" : inputBanner(state.input);
+
+  useEffect(() => {
+    return mountControlOverlay(controlLive ? banner || "AI is controlling the game" : "", () => {
+      void stopControl();
+    });
+  }, [controlLive, banner]);
+
+  useEffect(() => bindStopChord(() => void stopControl()), []);
+
+  useEffect(() => watchManualOverride(() => controlLive, () => void stopControl()), [controlLive]);
+
   const look = async (question: string, nextModel?: string) => {
     if (streaming && requestRef.current) {
       const previous = requestRef.current;
@@ -417,20 +455,29 @@ export function ChatPanel() {
     const requestId = newRequestId();
     requestRef.current = requestId;
     setStreaming(true);
+    setCapturing(true);
     setError("");
     setSuggestions([]);
     setState((prev) => ({
       ...prev,
-      messages: [...prev.messages, thinkingBubble(requestId, "Looking at your screen...")],
+      messages: [...prev.messages, thinkingBubble(requestId, "Taking photo")],
     }));
     try {
       await stopSpeaking();
+      toaster.toast({ title: "Deckling", body: "Taking photo", duration: 2500 });
       const snapshot = await syncFocusedGame(true);
       const shot = await prepareScreenCapture(() => Navigation.CloseSideMenus(), sleep, trySteamScreenshot);
+      setState((prev) => ({
+        ...prev,
+        messages: prev.messages.map((item) =>
+          item.id === requestId ? { ...item, status: "Looking at your screen..." } : item,
+        ),
+      }));
       const result = await lookAtScreen(providerId, modelId, question, requestId, snapshot.name, shot || "", true);
       if (!result.ok) {
         requestRef.current = null;
         setStreaming(false);
+        setCapturing(false);
         setError(result.error || "Could not look at the screen");
         setSuggestions(result.suggestions || []);
         setState((prev) => ({ ...prev, messages: prev.messages.filter((item) => item.id !== requestId) }));
@@ -447,8 +494,11 @@ export function ChatPanel() {
     } catch (err) {
       requestRef.current = null;
       setStreaming(false);
+      setCapturing(false);
       setError(errorMessage(err, "Could not look at the screen"));
       setState((prev) => ({ ...prev, messages: prev.messages.filter((item) => item.id !== requestId) }));
+    } finally {
+      setCapturing(false);
     }
   };
   lookRef.current = (question?: string) => look(question ?? draft);
@@ -463,6 +513,10 @@ export function ChatPanel() {
     }
     if (!providerId) {
       setError(nextStep("Add a provider in settings first"));
+      return;
+    }
+    if (!text.trim()) {
+      setError("Type a message first");
       return;
     }
     const requestId = newRequestId();
@@ -512,8 +566,24 @@ export function ChatPanel() {
       if (requestId) {
         await cancelChat(requestId);
       }
+      await emergencyStop("Stopped.");
     } catch (err) {
       setError(nextStep(errorMessage(err, "Could not stop. Try again.")));
+    }
+  };
+
+  const stopControl = async () => {
+    const next = await emergencyStop("AI control stopped.");
+    if (next) {
+      setState((prev) => ({ ...prev, input: { ...defaultInput(), ...next } }));
+    }
+    const requestId = requestRef.current;
+    if (requestId) {
+      try {
+        await cancelChat(requestId);
+      } catch {
+        // The overlay already asked the backend to release the pad.
+      }
     }
   };
 
@@ -543,43 +613,6 @@ export function ChatPanel() {
               ? "Paused"
               : "Mic";
 
-  const openSwitcher = () => {
-    const handle = { close: () => undefined as void };
-    const opened = showModal(
-      <ModalRoot onCancel={() => handle.close()} bDisableBackgroundDismiss>
-        <PanelSection title="Provider and model">
-          {state.providers.map((item) => (
-            <ButtonItem
-              key={item.id}
-              layout="below"
-              onClick={() => {
-                setProviderId(item.id);
-                setModel(item.default_model || "");
-              }}
-            >
-              {providerId === item.id ? `Using ${item.name}` : item.name}
-            </ButtonItem>
-          ))}
-          <ModelPicker
-            label="Model"
-            models={models}
-            value={model}
-            onChange={setModel}
-            onRefresh={() => setModelReload((value) => value + 1)}
-            loading={modelsLoading}
-            error={modelsError}
-            visionIds={visionModels}
-          />
-          <ButtonItem layout="below" onClick={() => handle.close()}>
-            Done
-          </ButtonItem>
-        </PanelSection>
-      </ModalRoot>,
-      window,
-    );
-    handle.close = () => opened.Close();
-  };
-
   function applyOpened(result: SessionResult) {
     if (!result.ok || !result.messages || !result.current_session_id) {
       setError(result.error || "Could not open that conversation");
@@ -601,9 +634,24 @@ export function ChatPanel() {
     }
   }
 
+  const sessionTitle =
+    state.sessions.find((item) => item.id === state.current_session_id)?.title || "Chat";
+
   return (
     <>
       <style>{`
+        .deckling-qam { font-size: 16px; line-height: 1.35; }
+        .deckling-banner {
+          margin: 8px 0;
+          padding: 10px 12px;
+          border-radius: 8px;
+          font-size: 16px;
+          font-weight: 600;
+        }
+        .deckling-banner.capture { background: #1b3a4a; color: #d7f3ee; }
+        .deckling-banner.switch { background: #1b2836; color: #fff; }
+        .deckling-banner.control { background: #9b1c1c; color: #fff; }
+        .deckling-banner.think { background: #15202b; color: #c7d5e0; }
         .deckling-bubble p { margin: 0 0 8px; }
         .deckling-bubble ul { margin: 0 0 8px; padding-left: 18px; }
         .deckling-bubble pre { margin: 0 0 8px; padding: 8px; overflow-x: auto; background: #0e141b; border-radius: 6px; }
@@ -624,67 +672,87 @@ export function ChatPanel() {
           40% { opacity: 1; }
         }
       `}</style>
-      <PanelSection title="Deckling">
+      <div className="deckling-qam">
+      {banner ? (
+        <div className={`deckling-banner ${capturing ? "capture" : controlLive ? "control" : "think"}`}>{banner}</div>
+      ) : null}
+      {switchNote ? <div className="deckling-banner switch">{switchNote}</div> : null}
+      {streaming && !capturing ? <div className="deckling-banner think">Working on your message…</div> : null}
+
+      <PanelSection title={state.game?.name || "Deckling"}>
         {loading ? (
           <PanelSectionRow>
             <div>Loading…</div>
           </PanelSectionRow>
         ) : null}
+        <PanelSectionRow>
+          <div>
+            <div style={{ fontSize: "18px", fontWeight: 600 }}>{sessionTitle}</div>
+            {state.game?.rich_presence ? <div style={{ opacity: 0.8, marginTop: "4px" }}>{state.game.rich_presence}</div> : null}
+            {state.game?.achievements_total ? (
+              <div style={{ opacity: 0.8, marginTop: "4px" }}>
+                {`Achievements ${state.game.achievements_unlocked ?? 0}/${state.game.achievements_total}`}
+              </div>
+            ) : null}
+          </div>
+        </PanelSectionRow>
         {state.providers.length === 0 && !loading ? (
-          <ButtonItem layout="below" onClick={() => openSettings()}>
+          <DeckRow layout="below" onClick={() => openSettings()}>
             Add a provider in Settings
-          </ButtonItem>
+          </DeckRow>
         ) : null}
         {state.providers.length > 0 ? (
-          <ButtonItem layout="below" onClick={openSwitcher}>
-            {`${currentProvider?.name || "Provider"} · ${model || "choose a model"}`}
-          </ButtonItem>
+          <>
+            <DeckDropdown
+              label="Provider"
+              value={providerId}
+              options={state.providers.map((item) => ({ data: item.id, label: item.name }))}
+              onChange={(id) => {
+                setProviderId(id);
+                const next = state.providers.find((item) => item.id === id);
+                setModel(next?.default_model || "");
+              }}
+            />
+            <DeckDropdown
+              label="Model"
+              value={model}
+              options={(models.includes(model) || !model ? models : [model, ...models]).map((id) => ({
+                data: id,
+                label: visionModels.includes(id) ? `${id} · sees the screen` : id,
+              }))}
+              onChange={setModel}
+              disabled={modelsLoading}
+              description={modelsError || (modelsLoading ? "Loading models…" : currentProvider?.name)}
+            />
+            {modelsError ? (
+              <DeckRow layout="below" onClick={() => setModelReload((value) => value + 1)}>
+                Refresh models
+              </DeckRow>
+            ) : null}
+          </>
         ) : null}
       </PanelSection>
 
-      {state.game?.name ? (
-        <PanelSection title="Now playing">
-          <PanelSectionRow>
-            <div style={{ fontSize: "16px" }}>
-              {state.game.capsule ? (
-                <img
-                  src={state.game.capsule}
-                  alt=""
-                  style={{ width: "100%", borderRadius: "6px", marginBottom: "8px" }}
-                />
-              ) : null}
-              <div>{state.game.name}</div>
-              {state.game.rich_presence ? (
-                <div style={{ opacity: 0.8, marginTop: "4px" }}>{state.game.rich_presence}</div>
-              ) : null}
-              {state.game.achievements_total ? (
-                <div style={{ opacity: 0.8, marginTop: "4px" }}>
-                  {`Achievements ${state.game.achievements_unlocked ?? 0}/${state.game.achievements_total}`}
-                </div>
-              ) : null}
-              {switchNote ? <div style={{ marginTop: "6px" }}>{switchNote}</div> : null}
-            </div>
-          </PanelSectionRow>
-          {state.suggestions.map((prompt) => (
-            <ButtonItem key={prompt} layout="below" onClick={() => void send(prompt)}>
-              {prompt}
-            </ButtonItem>
-          ))}
+      {controlLive ? (
+        <PanelSection title="AI control">
+          <DeckRow layout="below" onClick={() => void stopControl()}>
+            Stop AI Control
+          </DeckRow>
         </PanelSection>
       ) : null}
 
       <PanelSection title="Chat">
         {speaking ? (
-          <ButtonItem layout="below" onClick={() => void stopTalking()}>
+          <DeckRow layout="below" onClick={() => void stopTalking()}>
             Stop talking
-          </ButtonItem>
+          </DeckRow>
         ) : null}
         {state.messages.length === 0 ? (
           <PanelSectionRow>
-            <div style={{ fontSize: "16px" }}>
+            <div>
               {state.providers.length === 0
                 ? "Add a provider and I'll be right here."
-                : "I'm here. Ask about the game, or tell me to look at the screen."}
+                : "Ask about the game, look at the screen, or talk."}
             </div>
           </PanelSectionRow>
         ) : (
@@ -699,20 +767,17 @@ export function ChatPanel() {
           </PanelSectionRow>
         ) : null}
         {suggestions.map((id) => (
-          <ButtonItem key={id} layout="below" onClick={() => void look(draft, id)}>
+          <DeckRow key={id} layout="below" onClick={() => void look(draft, id)}>
             {`Switch to ${id}`}
-          </ButtonItem>
+          </DeckRow>
         ))}
-        <ButtonItem layout="below" onClick={() => void look(draft || "What am I looking at, and what should I do next?")}>
-          Look at my screen
-        </ButtonItem>
       </PanelSection>
 
       <PanelSection title="Message">
         {streaming ? (
-          <ButtonItem layout="below" onClick={() => void stop()}>
-            Stop generation
-          </ButtonItem>
+          <DeckRow layout="below" onClick={() => void stop()}>
+            Stop
+          </DeckRow>
         ) : null}
         <PanelSectionRow>
           <TextField
@@ -725,11 +790,14 @@ export function ChatPanel() {
           />
         </PanelSectionRow>
         {streaming ? null : (
-          <ButtonItem layout="below" disabled={!providerId} onClick={() => void send()}>
+          <DeckRow layout="below" disabled={!providerId} onClick={() => void send()}>
             Send
-          </ButtonItem>
+          </DeckRow>
         )}
-        <ButtonItem
+        <DeckRow layout="below" onClick={() => void look(draft || "What am I looking at, and what should I do next?")}>
+          Look at my screen
+        </DeckRow>
+        <DeckRow
           layout="below"
           disabled={streaming}
           onClick={() => {
@@ -744,10 +812,10 @@ export function ChatPanel() {
             void pushToTalk().catch((err) => setError(errorMessage(err, "Could not use the microphone.")));
           }}
         >
-          {micLabel}
-        </ButtonItem>
+          {speaking ? "Stop talking" : micLabel === "Mic" ? "Push to talk" : micLabel}
+        </DeckRow>
         {state.hearing.wake_enabled ? (
-          <ButtonItem
+          <DeckRow
             layout="below"
             onClick={() =>
               void stopListening().then((result) => {
@@ -758,12 +826,61 @@ export function ChatPanel() {
             }
           >
             Stop listening
-          </ButtonItem>
+          </DeckRow>
         ) : null}
-        <ButtonItem layout="below" onClick={() => openSettings()}>
+        {state.input.enabled ? (
+          <DeckRow
+            layout="below"
+            onClick={() => {
+              if (controlLive) {
+                void stopControl();
+                return;
+              }
+              void saveInput({ enabled: false }).then((result) => {
+                if (result.input) {
+                  setState((prev) => ({ ...prev, input: { ...defaultInput(), ...result.input } }));
+                }
+              });
+            }}
+          >
+            {controlLive ? "Stop AI Control" : "AI game control: on — turn off"}
+          </DeckRow>
+        ) : (
+          <DeckRow layout="below" onClick={() => openSettings()}>
+            AI game control is off — open Settings
+          </DeckRow>
+        )}
+        <DeckRow
+          layout="below"
+          onClick={() => {
+            void newSession().then((result) => applyOpened(result));
+          }}
+        >
+          New chat
+        </DeckRow>
+        <DeckRow layout="below" onClick={() => setChatsOpen(true)}>
+          Chats
+        </DeckRow>
+        {state.suggestions.slice(0, 2).map((prompt) => (
+          <DeckRow key={prompt} layout="below" onClick={() => void send(prompt)}>
+            {prompt}
+          </DeckRow>
+        ))}
+        <DeckRow layout="below" onClick={() => openSettings()}>
           Settings
-        </ButtonItem>
+        </DeckRow>
       </PanelSection>
+      {chatsOpen ? (
+        <ChatList
+          sessions={state.sessions}
+          currentId={state.current_session_id}
+          activeKey={state.game?.game_key || ""}
+          activeLabel={state.game?.name || "General"}
+          onApply={applyOpened}
+          onClose={() => setChatsOpen(false)}
+        />
+      ) : null}
+      </div>
     </>
   );
 }
