@@ -11,7 +11,9 @@ import array
 import json
 import math
 import os
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -69,11 +71,38 @@ import shutil
 import sys
 import warnings
 
+# Cap BLAS/OpenMP before numpy or onnxruntime import. Handhelds such as the
+# ROG Ally X expose 16 threads; an unbounded pool wastes RAM beside a game.
+for _thread_env in (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "ORT_NUM_THREADS",
+):
+    os.environ[_thread_env] = "1"
+os.environ["OMP_WAIT_POLICY"] = "PASSIVE"
+
 os.nice(15)
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 # AMD handhelds have no CUDA. onnxruntime still warns when a model asks for it.
 warnings.filterwarnings("ignore", message=".*CUDAExecutionProvider.*", category=UserWarning)
 warnings.filterwarnings("ignore", message=".*not in available provider names.*", category=UserWarning)
+
+def _session_options(ort):
+    factory = getattr(ort, "SessionOptions", None)
+    if factory is None:
+        return None
+    try:
+        opts = factory()
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        if hasattr(opts, "enable_cpu_mem_arena"):
+            opts.enable_cpu_mem_arena = False
+        return opts
+    except Exception:
+        return None
 
 def _prefer_cpu_provider() -> None:
     try:
@@ -89,6 +118,10 @@ def _prefer_cpu_provider() -> None:
         class CpuInferenceSession(original):
             def __init__(self, *args, **kwargs):
                 kwargs["providers"] = cpu
+                if kwargs.get("sess_options") is None and len(args) < 2:
+                    opts = _session_options(ort)
+                    if opts is not None:
+                        kwargs["sess_options"] = opts
                 super().__init__(*args, **kwargs)
 
         ort.InferenceSession = CpuInferenceSession
@@ -96,6 +129,10 @@ def _prefer_cpu_provider() -> None:
 
     def session(*args, **kwargs):
         kwargs["providers"] = cpu
+        if kwargs.get("sess_options") is None and len(args) < 2:
+            opts = _session_options(ort)
+            if opts is not None:
+                kwargs["sess_options"] = opts
         return original(*args, **kwargs)
 
     ort.InferenceSession = session
@@ -106,24 +143,32 @@ def main() -> None:
     import openwakeword
     from openwakeword.model import Model
 
+    path = os.environ["DECKLING_WAKE_MODEL"]
     source = os.environ.get("DECKLING_MODEL_DIR") or ""
     dest = os.path.join(os.path.dirname(openwakeword.__file__), "resources", "models")
     os.makedirs(dest, exist_ok=True)
+    wanted = {"melspectrogram.onnx", "embedding_model.onnx", os.path.basename(path)}
     if os.path.isdir(source):
         for name in os.listdir(source):
-            if name.endswith(".onnx"):
+            if name in wanted:
                 target = os.path.join(dest, name)
                 if not os.path.exists(target):
                     shutil.copy2(os.path.join(source, name), target)
-    path = os.environ["DECKLING_WAKE_MODEL"]
+    if not path or not os.path.isfile(path):
+        raise SystemExit("wake model is missing")
     params = inspect.signature(Model.__init__).parameters
     model_kwargs = {}
     if "providers" in params:
         model_kwargs["providers"] = ["CPUExecutionProvider"]
-    if "wakeword_models" in params:
+    # openWakeWord 0.4.0 loads every bundled model when these lists are empty.
+    if "wakeword_model_paths" in params:
+        model = Model(wakeword_model_paths=[path], **model_kwargs)
+    elif "wakeword_models" in params:
         model = Model(wakeword_models=[path], inference_framework="onnx", **model_kwargs)
     else:
-        model = Model(wakeword_model_paths=[path], **model_kwargs)
+        raise SystemExit("openWakeWord cannot load a single wake word model")
+    sys.stdout.write(json.dumps({"ready": True}) + "\\n")
+    sys.stdout.flush()
     threshold = float(os.environ.get("DECKLING_WAKE_THRESHOLD") or "0.5")
     frame = 1280 * 2
     while True:
@@ -164,12 +209,13 @@ import sys
 
 def main() -> int:
     sys.path.insert(0, os.environ.get("DECKLING_PY_MODULES") or "")
-    from ai_assistant.hearing import capture_utterance
+    from ai_assistant.hearing import transcribe_utterance
 
-    result = capture_utterance(
+    result = transcribe_utterance(
         os.environ.get("DECKLING_SETTINGS") or "",
         os.environ.get("DECKLING_RUNTIME") or "",
         os.environ.get("DECKLING_PYTHON") or "",
+        os.environ.get("DECKLING_WAV") or "",
     )
     sys.stdout.write(json.dumps(result) + "\\n")
     sys.stdout.flush()
@@ -181,7 +227,17 @@ if __name__ == "__main__":
 
 
 STDERR_READ_LIMIT = 8192
-ERROR_TEXT_LIMIT = 300
+ERROR_TEXT_LIMIT = 400
+WAKE_FRAME = 1280 * 2
+MIC_SETTLE_S = 0.12
+THREAD_CAP_ENV = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "ORT_NUM_THREADS",
+)
 
 
 def _failure_text(exc: BaseException) -> str:
@@ -283,6 +339,85 @@ def _is_harmless_warning_line(line: str) -> bool:
     return False
 
 
+def cap_worker_threads(env: dict[str, str]) -> dict[str, str]:
+    """Keep onnxruntime and BLAS from opening a thread per handheld CPU."""
+    capped = dict(env)
+    for key in THREAD_CAP_ENV:
+        capped[key] = "1"
+    capped["OMP_WAIT_POLICY"] = "PASSIVE"
+    return capped
+
+
+def _wait_returncode(proc: Any, timeout: float = 0.4) -> int | None:
+    code = proc_returncode(proc)
+    if code is not None:
+        return code
+    waiter = getattr(proc, "wait", None)
+    if callable(waiter):
+        try:
+            waiter(timeout=timeout)
+        except Exception:
+            pass
+    return proc_returncode(proc)
+
+
+def _stderr_tail(stderr: str, limit: int = 160) -> str:
+    lines = [line.strip() for line in (stderr or "").replace("\r\n", "\n").split("\n") if line.strip()]
+    kept: list[str] = []
+    for line in lines:
+        if _is_harmless_warning_line(line):
+            continue
+        if line.startswith((" ", "\t")) and kept and _is_harmless_warning_line(kept[-1]):
+            continue
+        kept.append(line)
+    text = " | ".join(kept[-3:])
+    if len(text) > limit:
+        text = text[-limit:]
+    return text
+
+
+def describe_worker_exit(
+    stderr: str,
+    *,
+    returncode: int | None = None,
+    fallback: str = "",
+    phase: str = "",
+    kind: str = "wake worker",
+) -> str:
+    """Turn a worker exit into a user-facing error, including SIGKILL/OOM clues."""
+    parsed = worker_error_text(stderr, returncode=None)
+    where = f" during {phase}" if phase else ""
+    killed = returncode in {-signal.SIGKILL, -9, 9, -signal.SIGTERM, -15}
+    if parsed:
+        if killed:
+            signal_name = "SIGKILL" if returncode in {-signal.SIGKILL, -9, 9} else "SIGTERM"
+            text = f"{parsed} ({kind}{where}, {signal_name})"
+        else:
+            text = parsed
+        return text[:ERROR_TEXT_LIMIT]
+    if returncode in {-signal.SIGKILL, -9, 9}:
+        text = (
+            f"{kind} was killed{where} (SIGKILL, exit -9). "
+            "The process was stopped from outside Python, which happens on a restart, "
+            "when memory is exhausted, or when the OOM killer ends a heavy process."
+        )
+        tail = _stderr_tail(stderr)
+        if tail:
+            text = f"{text} Last stderr: {tail}"
+        return text[:ERROR_TEXT_LIMIT]
+    if returncode in {-signal.SIGTERM, -15}:
+        return f"{kind} was stopped{where} (SIGTERM, exit -15)."[:ERROR_TEXT_LIMIT]
+    if returncode not in {None, 0}:
+        text = fallback or f"{kind} exited {returncode}"
+        if phase:
+            text = f"{text} during {phase}"
+        tail = _stderr_tail(stderr)
+        if tail:
+            text = f"{text}. Last stderr: {tail}"
+        return text[:ERROR_TEXT_LIMIT]
+    return ""
+
+
 def worker_error_text(stderr: str, *, returncode: int | None = None, fallback: str = "") -> str:
     """Return the meaningful worker error, ignoring onnxruntime UserWarning noise.
 
@@ -335,19 +470,61 @@ def capture_utterance(settings_dir: str, runtime_dir: str, python: str) -> dict[
         engine._done_chime()
         if not pcm:
             return {"ok": True, "text": "", "empty": True}
-        engine._set_phase("transcribing", "Transcribing")
         path = engine._keep_or_temp(pcm)
-        try:
-            text = engine.transcribe_file(path).strip()
-        finally:
-            if not engine.public()["debug_audio"]:
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
+        return transcribe_utterance(settings_dir, runtime_dir, python, path, delete=not engine.public()["debug_audio"])
+    except BaseException as exc:
+        return {"ok": False, "error": _failure_text(exc), "trace": traceback.format_exc()[-1200:]}
+
+
+def transcribe_utterance(
+    settings_dir: str,
+    runtime_dir: str,
+    python: str,
+    wav_path: str,
+    *,
+    delete: bool | None = None,
+) -> dict[str, Any]:
+    """Transcribe a recorded line. The parent keeps the microphone handoff."""
+    try:
+        store = Store(settings_dir, runtime_dir)
+        engine = HearingEngine(store, python=python or None)
+        engine.autostart = False
+        if not wav_path or not os.path.isfile(wav_path):
+            return {"ok": True, "text": "", "empty": True}
+        engine._set_phase("transcribing", "Transcribing")
+        text = engine.transcribe_file(wav_path).strip()
+        drop = (not engine.public()["debug_audio"]) if delete is None else delete
+        if drop:
+            try:
+                os.remove(wav_path)
+            except OSError:
+                pass
         return {"ok": True, "text": text, "empty": not bool(text)}
     except BaseException as exc:
         return {"ok": False, "error": _failure_text(exc), "trace": traceback.format_exc()[-1200:]}
+
+
+def _read_mic(stream: Any, size: int, halt: threading.Event | None = None) -> bytes | None:
+    """Read capture bytes. None means timeout, empty means the stream ended."""
+    if halt is not None and halt.is_set():
+        return b""
+    fileno = getattr(stream, "fileno", None)
+    if callable(fileno):
+        try:
+            ready, _, _ = select.select([stream], [], [], 0.2)
+        except Exception:
+            ready = [stream]
+        if not ready:
+            return None
+    try:
+        chunk = stream.read(size)
+    except Exception:
+        return b""
+    if not chunk:
+        return b""
+    if isinstance(chunk, str):
+        return chunk.encode("utf-8", "replace")
+    return bytes(chunk)
 
 
 def public_hearing(config: dict[str, Any] | None, phase: str = "off") -> dict[str, Any]:
@@ -535,6 +712,12 @@ class HearingEngine:
         self._last_failure = ""
         self._test_stop = threading.Event()
         self._test_thread: threading.Thread | None = None
+        self._interrupt_gen = 0
+        self._input_level = 0.0
+        self._live_mic: Any = None
+        self._mic_held = False
+        self._pump_halt = threading.Event()
+        self._pump_thread: threading.Thread | None = None
 
     def public(self) -> dict[str, Any]:
         try:
@@ -586,6 +769,7 @@ class HearingEngine:
 
     def stop(self) -> None:
         self._stop.set()
+        self._bump_interrupt()
         self._stop_procs()
         thread = self._thread
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
@@ -694,7 +878,7 @@ class HearingEngine:
             self.report_failure(RuntimeError(self.public()["wake_error"]))
             self._stop.wait(2)
         while not self._stop.is_set():
-            if self._test_thread is not None and self._test_thread.is_alive():
+            if self._busy or (self._test_thread is not None and self._test_thread.is_alive()):
                 self._stop.wait(0.3)
                 continue
             if self._paused():
@@ -705,8 +889,10 @@ class HearingEngine:
             try:
                 if self._listen_once():
                     self._utterance_isolated()
+                    self._settle_mic()
             except BaseException as exc:
                 self.report_failure(exc)
+                self._drop_live_mic()
                 self._stop.wait(2)
                 continue
             if time.monotonic() - started < 1 and not self._stop.is_set():
@@ -719,11 +905,14 @@ class HearingEngine:
         raw = str(message or "").strip()
         if not raw:
             return
-        text = worker_error_text(raw)
+        if "UserWarning:" in raw or "Traceback" in raw or "CUDAExecutionProvider" in raw:
+            text = worker_error_text(raw)
+        else:
+            text = raw
         if not text:
             return
         if len(text) > ERROR_TEXT_LIMIT:
-            text = text[-ERROR_TEXT_LIMIT:]
+            text = text[:ERROR_TEXT_LIMIT]
         if text == self._last_failure:
             self._phase = "error"
             return
@@ -743,6 +932,8 @@ class HearingEngine:
     def _ptt(self) -> None:
         self._busy = True
         self._stop_procs()
+        self._drop_live_mic()
+        self._settle_mic()
         try:
             if not self.public()["stt_backend"]:
                 self.install()
@@ -771,15 +962,26 @@ class HearingEngine:
             self._busy = False
 
     def _utterance_isolated(self) -> None:
-        """Post-wake work runs in another process. The plugin process only reads the result."""
+        """Keep the wake capture open, record the command, then transcribe in a child."""
         self._busy = True
         self.notify({"type": "hearing", "phase": "heard", "message": "Listening"})
         try:
-            result = self._run_voice_worker()
+            self._chime()
+            self._set_phase("recording", "Hearing you")
+            pcm = self._record_held()
+            self._drop_live_mic()
+            self._settle_mic()
+            self._done_chime()
+            if not pcm:
+                self._set_phase("listening" if self.public()["wake_enabled"] else "off", "Didn't catch that")
+                return
+            path = self._keep_or_temp(pcm)
+            result = self._run_voice_worker(path)
         except BaseException as exc:
             self.report_failure(exc)
             return
         finally:
+            self._drop_live_mic()
             self._busy = False
         if not result.get("ok"):
             self._surface(str(result.get("error") or "voice worker failed"))
@@ -791,7 +993,7 @@ class HearingEngine:
         phase = "listening" if self.public()["wake_enabled"] and not self._paused() else "off"
         self._set_phase(phase, "" if text else "Didn't catch that")
 
-    def _run_voice_worker(self) -> dict[str, Any]:
+    def _run_voice_worker(self, wav_path: str = "") -> dict[str, Any]:
         worker = self._write_worker("post_wake_worker.py", POST_WAKE_WORKER)
         env = os.environ.copy()
         env.pop("LD_LIBRARY_PATH", None)
@@ -800,6 +1002,7 @@ class HearingEngine:
         env["DECKLING_SETTINGS"] = self.store.settings_dir
         env["DECKLING_RUNTIME"] = self.store.runtime_dir
         env["DECKLING_PYTHON"] = self.python
+        env["DECKLING_WAV"] = wav_path
         env["PYTHONNOUSERSITE"] = "1"
         proc = self.popen(
             self._argv(worker),
@@ -822,7 +1025,12 @@ class HearingEngine:
         code = proc_returncode(proc)
         if code is None:
             code = getattr(proc, "returncode", 1)
-        detail = worker_error_text(raw[-STDERR_READ_LIMIT:], returncode=code, fallback=f"voice worker exited {code}")
+        detail = describe_worker_exit(
+            raw[-STDERR_READ_LIMIT:],
+            returncode=code,
+            fallback=f"voice worker exited {code}",
+            kind="voice worker",
+        )
         return {"ok": False, "error": detail or f"voice worker exited {code}"}
 
     def _finish_pcm(self, pcm: bytes) -> None:
@@ -856,38 +1064,59 @@ class HearingEngine:
         env["DECKLING_MODEL_DIR"] = os.path.dirname(model)
         env["DECKLING_WAKE_THRESHOLD"] = str(threshold_for(self.public()["sensitivity"]))
         env.pop("DECKLING_WAKE_REPORT", None)
+        env = cap_worker_threads(env)
         capture, capture_env = capture_command(self.which, source=self._input_source())
+        self._drop_live_mic()
         mic = self.popen(capture, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=capture_env)
         start_stderr_drain(mic)
         brain = self.popen(
             self._argv(worker),
-            stdin=mic.stdout,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
             start_new_session=True,
         )
         start_stderr_drain(brain)
-        self._close_pipe(getattr(mic, "stdout", None))
+        owned = [mic, brain]
         with self._lock:
-            self._procs.extend([mic, brain])
+            self._procs.extend(owned)
+        self._mic_held = True
+        interrupt_gen = self._interrupt_gen
+        saw_ready = False
+        woke = False
+        self._start_pump(mic, brain)
         try:
             assert brain.stdout is not None
             while not self._stop.is_set():
                 line = brain.stdout.readline()
                 if not line:
-                    self._note_mic_error(mic)
-                    self._note_worker_error(brain)
+                    if self._listen_interrupted(interrupt_gen, mic, brain):
+                        return False
+                    phase = "listening" if saw_ready else "startup"
+                    self._note_mic_error(mic, phase=phase)
+                    self._note_worker_error(brain, phase=phase)
                     return False
                 try:
                     payload = json.loads(line.decode("utf-8", "replace"))
                 except (UnicodeError, json.JSONDecodeError, ValueError):
                     continue
+                if isinstance(payload, dict) and payload.get("ready"):
+                    saw_ready = True
+                    continue
                 if isinstance(payload, dict) and payload.get("wake"):
+                    woke = True
                     return True
             return False
         finally:
-            self._stop_procs()
+            self._stop_pump()
+            if woke and not self._stop.is_set() and not self._listen_interrupted(interrupt_gen, mic, brain):
+                self._release_procs([brain])
+                self._live_mic = mic
+                self._mic_held = True
+            else:
+                self._release_procs(owned)
+                self._mic_held = False
 
     def _input_source(self) -> str:
         saved = str(self.public().get("mic_source") or "")
@@ -910,6 +1139,13 @@ class HearingEngine:
 
     def mic_level(self) -> dict[str, Any]:
         source = self._input_source()
+        if self._mic_in_use():
+            return {
+                "ok": True,
+                "level": round(min(1.0, self._input_level), 3),
+                "source": source,
+                "shared": True,
+            }
         try:
             argv, env = capture_command(self.which, source=source)
         except RuntimeError as exc:
@@ -918,13 +1154,15 @@ class HearingEngine:
         try:
             assert proc.stdout is not None
             chunk = proc.stdout.read(RATE * 2 // 5)
+            self._note_level(chunk or b"")
         finally:
             _kill(proc)
         if not chunk:
-            detail = worker_error_text(
+            detail = describe_worker_exit(
                 read_proc_stderr(proc),
                 returncode=proc_returncode(proc),
                 fallback="microphone capture failed",
+                kind="microphone capture",
             )
             if detail:
                 return {"ok": False, "error": detail, "level": 0, "source": source}
@@ -933,6 +1171,7 @@ class HearingEngine:
 
     def start_wake_test(self) -> dict[str, Any]:
         self._test_stop.set()
+        self._bump_interrupt()
         self._stop_procs()
         previous = self._test_thread
         if previous is not None and previous.is_alive():
@@ -944,6 +1183,7 @@ class HearingEngine:
 
     def stop_wake_test(self) -> dict[str, Any]:
         self._test_stop.set()
+        self._bump_interrupt()
         self._stop_procs()
         return {"ok": True, "hearing": self.public()}
 
@@ -965,25 +1205,31 @@ class HearingEngine:
         env["DECKLING_MODEL_DIR"] = os.path.dirname(model)
         env["DECKLING_WAKE_THRESHOLD"] = str(threshold_for(self.public()["sensitivity"]))
         env["DECKLING_WAKE_REPORT"] = "1"
+        env = cap_worker_threads(env)
         try:
             capture, capture_env = capture_command(self.which, source=self._input_source())
         except RuntimeError as exc:
             self.report_failure(exc)
             return
+        self._drop_live_mic()
         mic = self.popen(capture, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=capture_env)
         start_stderr_drain(mic)
         brain = self.popen(
             self._argv(worker),
-            stdin=mic.stdout,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
             start_new_session=True,
         )
         start_stderr_drain(brain)
-        self._close_pipe(getattr(mic, "stdout", None))
+        owned = [mic, brain]
         with self._lock:
-            self._procs.extend([mic, brain])
+            self._procs.extend(owned)
+        self._mic_held = True
+        interrupt_gen = self._interrupt_gen
+        saw_ready = False
+        self._start_pump(mic, brain)
         deadline = time.monotonic() + 15
         try:
             assert brain.stdout is not None
@@ -991,19 +1237,26 @@ class HearingEngine:
                 line = brain.stdout.readline()
                 if not line:
                     # Stopping the test kills the worker. That empty read is not a crash.
-                    if self._test_stop.is_set():
+                    if self._wake_test_interrupted(interrupt_gen, mic, brain):
                         break
                     # The worker also exits when capture stdin closes. A CUDA
                     # UserWarning on stderr is leftover startup noise, not the
                     # reason the test stopped. Surface a real traceback, or the
                     # microphone error, instead of the first 300 warning bytes.
-                    self._note_mic_error(mic)
-                    self._note_worker_error(brain)
+                    phase = "listening" if saw_ready else "startup"
+                    self._note_mic_error(mic, phase=phase)
+                    self._note_worker_error(brain, phase=phase)
                     break
                 try:
                     payload = json.loads(line.decode("utf-8", "replace"))
                 except (UnicodeError, json.JSONDecodeError, ValueError):
                     continue
+                if not isinstance(payload, dict):
+                    continue
+                if payload.get("ready") and payload.get("score") is None:
+                    saw_ready = True
+                    continue
+                saw_ready = True
                 score = payload.get("score")
                 heard = bool(payload.get("wake"))
                 self.notify(
@@ -1017,38 +1270,86 @@ class HearingEngine:
         except Exception as exc:
             self.report_failure(exc)
         finally:
-            self._stop_procs()
+            self._stop_pump()
+            self._release_procs(owned)
+            self._mic_held = False
             phase = "listening" if self.public()["wake_enabled"] and not self._paused() else "off"
             self._set_phase(phase, "")
 
-    def _note_mic_error(self, proc: Any) -> None:
-        code = proc_returncode(proc)
+    def _note_mic_error(self, proc: Any, phase: str = "") -> None:
+        if self._proc_stopped_on_purpose(proc):
+            return
+        code = _wait_returncode(proc)
         if code in {None, 0}:
             return
-        detail = worker_error_text(
+        detail = describe_worker_exit(
             read_proc_stderr(proc),
             returncode=code,
             fallback=f"microphone capture exited {code}",
+            phase=phase,
+            kind="microphone capture",
         )
         if detail:
             self._surface(detail)
 
-    def _note_worker_error(self, proc: Any) -> None:
-        code = proc_returncode(proc)
-        detail = worker_error_text(read_proc_stderr(proc), returncode=code)
+    def _note_worker_error(self, proc: Any, phase: str = "") -> None:
+        if self._proc_stopped_on_purpose(proc):
+            return
+        code = _wait_returncode(proc)
+        detail = describe_worker_exit(
+            read_proc_stderr(proc),
+            returncode=code,
+            phase=phase,
+            kind="wake worker",
+        )
         if detail:
             self._surface(detail)
 
+    def _record_held(self) -> bytes:
+        mic = self._live_mic
+        stream = getattr(mic, "stdout", None) if mic is not None else None
+        if stream is None:
+            return self._record()
+        self._mic_held = True
+        return self._read_utterance(stream)
+
     def _record(self) -> bytes:
+        self._drop_live_mic()
         argv, env = capture_command(self.which, source=self._input_source())
         proc = self.popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
         with self._lock:
             self._procs.append(proc)
+        self._mic_held = True
         try:
             assert proc.stdout is not None
-            return _read_until_silence(proc.stdout, self._stop)
+            return self._read_utterance(proc.stdout)
         finally:
-            _kill(proc)
+            self._release_procs([proc])
+            self._mic_held = False
+
+    def _read_utterance(self, stream: Any) -> bytes:
+        width = RATE * 30 // 1000 * 2
+        pcm = bytearray()
+        max_bytes = RATE * 2 * MAX_MS // 1000
+        no_speech_bytes = RATE * 2 * NO_SPEECH_MS // 1000
+        while len(pcm) < max_bytes and not self._stop.is_set():
+            chunk = _read_mic(stream, width, self._stop)
+            if chunk is None:
+                continue
+            if not chunk:
+                break
+            self._note_level(chunk)
+            pcm.extend(chunk)
+            region = speech_region(bytes(pcm))
+            if region is not None:
+                return bytes(pcm[region[0] : region[1]])
+            if len(pcm) >= no_speech_bytes and speech_region(bytes(pcm), min_speech_ms=1) is None:
+                if _quiet(bytes(pcm)):
+                    return b""
+        region = speech_region(bytes(pcm))
+        if region is not None:
+            return bytes(pcm[region[0] : region[1]])
+        return bytes(pcm) if not _quiet(bytes(pcm)) else b""
 
     def _keep_or_temp(self, pcm: bytes) -> str:
         if self.public()["debug_audio"]:
@@ -1226,12 +1527,116 @@ class HearingEngine:
         except Exception:
             return
 
+    def _note_level(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        self._input_level = min(1.0, rms(chunk) / 32767)
+
+    def _mic_in_use(self) -> bool:
+        if self._mic_held or self._live_mic is not None or self._busy:
+            return True
+        if self._phase in {"listening", "recording"}:
+            return True
+        test = self._test_thread
+        return bool(test is not None and test.is_alive())
+
+    def _settle_mic(self) -> None:
+        if self.popen is subprocess.Popen:
+            time.sleep(MIC_SETTLE_S)
+
+    def _start_pump(self, mic: Any, brain: Any) -> None:
+        self._stop_pump()
+        self._pump_halt = threading.Event()
+        self._pump_thread = threading.Thread(
+            target=self._pump_mic,
+            args=(mic, brain, self._pump_halt),
+            name="deckling-mic-pump",
+            daemon=True,
+        )
+        self._pump_thread.start()
+
+    def _pump_mic(self, mic: Any, brain: Any, halt: threading.Event) -> None:
+        stdout = getattr(mic, "stdout", None)
+        stdin = getattr(brain, "stdin", None)
+        if stdout is None:
+            return
+        try:
+            while not halt.is_set() and not self._stop.is_set():
+                chunk = _read_mic(stdout, WAKE_FRAME, halt)
+                if chunk is None:
+                    continue
+                if not chunk:
+                    break
+                self._note_level(chunk)
+                if stdin is None:
+                    continue
+                try:
+                    stdin.write(chunk)
+                    flush = getattr(stdin, "flush", None)
+                    if callable(flush):
+                        flush()
+                except Exception:
+                    break
+        finally:
+            self._close_pipe(stdin)
+
+    def _stop_pump(self) -> None:
+        self._pump_halt.set()
+        thread = self._pump_thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=1)
+        self._pump_thread = None
+
+    def _drop_live_mic(self) -> None:
+        mic = self._live_mic
+        self._live_mic = None
+        if mic is not None:
+            self._release_procs([mic])
+        if self._live_mic is None and not self._procs:
+            self._mic_held = False
+
+    def _bump_interrupt(self) -> None:
+        with self._lock:
+            self._interrupt_gen += 1
+
+    def _listen_interrupted(self, generation: int, *procs: Any) -> bool:
+        if self._stop.is_set() or self._busy or self._paused():
+            return True
+        if generation != self._interrupt_gen:
+            return True
+        test = self._test_thread
+        if test is not None and test.is_alive() and test is not threading.current_thread():
+            return True
+        return any(self._proc_stopped_on_purpose(proc) for proc in procs)
+
+    def _wake_test_interrupted(self, generation: int, *procs: Any) -> bool:
+        if self._test_stop.is_set() or self._stop.is_set():
+            return True
+        if generation != self._interrupt_gen:
+            return True
+        return any(self._proc_stopped_on_purpose(proc) for proc in procs)
+
+    def _proc_stopped_on_purpose(self, proc: Any) -> bool:
+        return bool(getattr(proc, "_deckling_killed", False))
+
+    def _release_procs(self, procs: list[Any]) -> None:
+        owned = [proc for proc in procs if proc is not None]
+        owned_ids = {id(proc) for proc in owned}
+        with self._lock:
+            self._procs = [proc for proc in self._procs if id(proc) not in owned_ids]
+        for proc in owned:
+            _kill(proc)
+
     def _stop_procs(self) -> None:
+        self._bump_interrupt()
+        self._stop_pump()
+        self._live_mic = None
         with self._lock:
             procs = list(self._procs)
             self._procs.clear()
         for proc in procs:
             _kill(proc)
+        self._mic_held = False
 
 
 def _read_until_silence(stream: Any, stop: threading.Event) -> bytes:
@@ -1265,6 +1670,10 @@ def _quiet(pcm: bytes) -> bool:
 
 
 def _kill(proc: Any) -> None:
+    try:
+        proc._deckling_killed = True
+    except Exception:
+        pass
     try:
         proc.kill()
     except Exception:
