@@ -1,5 +1,5 @@
 import { addEventListener, removeEventListener, toaster } from "@decky/api";
-import { Navigation, PanelSectionRow, TextField } from "@decky/ui";
+import { ButtonItem, Focusable, Navigation, PanelSection, PanelSectionRow, TextField } from "@decky/ui";
 import { useEffect, useRef, useState } from "react";
 import {
   cancelChat,
@@ -11,7 +11,6 @@ import {
   setHearingActivity,
   stopSpeaking,
 } from "../api";
-import { DeckRow } from "../DeckRow";
 import { fieldValue } from "../form";
 import { nextStep } from "../hints";
 import {
@@ -592,22 +591,33 @@ export function ChatPanel() {
   return (
     <>
       <style>{`
-        .deckling-qam { font-size: 16px; line-height: 1.45; padding: 4px 0 8px; }
-        .deckling-game { opacity: 0.72; font-size: 14px; margin: 0 0 12px; }
-        .deckling-status { opacity: 0.82; font-size: 15px; margin: 0 0 12px; }
-        .deckling-error { color: #f2b8b5; white-space: pre-wrap; margin: 8px 0 12px; }
-        .deckling-empty { opacity: 0.7; margin: 8px 0 16px; }
+        .deckling-qam { font-size: 16px; line-height: 1.45; }
+        .deckling-game { opacity: 0.72; font-size: 14px; }
+        .deckling-status { opacity: 0.82; font-size: 15px; }
+        .deckling-error { color: #f2b8b5; white-space: pre-wrap; }
+        .deckling-empty { opacity: 0.7; }
         .deckling-banner.control {
           display: block;
-          margin: 0 0 12px;
-          padding: 12px;
+          padding: 10px 12px;
           border-radius: 8px;
           font-size: 16px;
           font-weight: 600;
           background: #9b1c1c;
           color: #fff;
         }
-        .deckling-actions { margin-top: 12px; }
+        .deckling-source {
+          font-size: 13px;
+          padding: 4px 8px;
+          border-radius: 999px;
+          border: 1px solid #7fd1c3;
+          background: transparent;
+          color: #7fd1c3;
+        }
+        .deckling-source.gpfocus,
+        .deckling-source:focus {
+          outline: 2px solid #fff;
+          outline-offset: 2px;
+        }
         .deckling-bubble p { margin: 0 0 8px; }
         .deckling-bubble ul { margin: 0 0 8px; padding-left: 18px; }
         .deckling-bubble pre { margin: 0 0 8px; padding: 8px; overflow-x: auto; background: #0e141b; border-radius: 6px; }
@@ -629,106 +639,136 @@ export function ChatPanel() {
         }
       `}</style>
       <div className="deckling-qam">
-      {liveControlBanner ? (
-        <DeckRow layout="below" onClick={() => void stopControl()}>
-          <span className="deckling-banner control">{liveControlBanner}</span>
-        </DeckRow>
-      ) : null}
-      {capturing ? <div className="deckling-status">Taking photo</div> : null}
-      {!capturing && streaming ? <div className="deckling-status">Working…</div> : null}
-      {switchNote ? <div className="deckling-status">{switchNote}</div> : null}
-      {deviceError ? <div className="deckling-error">{deviceError}</div> : null}
-      {state.game?.name ? <div className="deckling-game">{state.game.name}</div> : null}
+        <PanelSection>
+          {liveControlBanner ? (
+            <ButtonItem layout="below" onClick={() => void stopControl()}>
+              <span className="deckling-banner control">{liveControlBanner}</span>
+            </ButtonItem>
+          ) : null}
+          {capturing ? (
+            <PanelSectionRow>
+              <div className="deckling-status">Taking photo</div>
+            </PanelSectionRow>
+          ) : null}
+          {!capturing && streaming ? (
+            <PanelSectionRow>
+              <div className="deckling-status">Working…</div>
+            </PanelSectionRow>
+          ) : null}
+          {switchNote ? (
+            <PanelSectionRow>
+              <div className="deckling-status">{switchNote}</div>
+            </PanelSectionRow>
+          ) : null}
+          {deviceError ? (
+            <PanelSectionRow>
+              <div className="deckling-error">{deviceError}</div>
+            </PanelSectionRow>
+          ) : null}
+          {state.game?.name ? (
+            <PanelSectionRow>
+              <div className="deckling-game">{state.game.name}</div>
+            </PanelSectionRow>
+          ) : null}
 
-      {loading ? <div className="deckling-status">Loading…</div> : null}
-      {state.providers.length === 0 && !loading ? (
-        <DeckRow layout="below" onClick={() => openSettings()}>
-          Add a provider in Settings
-        </DeckRow>
-      ) : null}
+          {loading ? (
+            <PanelSectionRow>
+              <div className="deckling-status">Loading…</div>
+            </PanelSectionRow>
+          ) : null}
+          {state.providers.length === 0 && !loading ? (
+            <ButtonItem layout="below" onClick={() => openSettings()}>
+              Add a provider in Settings
+            </ButtonItem>
+          ) : null}
 
-      {state.messages.length === 0 && !loading ? (
-        <div className="deckling-empty">
-          {state.providers.length === 0 ? "Add a provider to start." : "Ask, look, or talk."}
-        </div>
-      ) : (
-        state.messages.map((message) => (
-          <MessageBubble key={message.id} message={message} live={streaming && message.id === requestRef.current} />
-        ))
-      )}
-      <div ref={bottomRef} />
-      {error ? <div className="deckling-error">{error}</div> : null}
-      {suggestions.map((id) => (
-        <DeckRow key={id} layout="below" onClick={() => void look(draft, id)}>
-          {`Switch to ${id}`}
-        </DeckRow>
-      ))}
+          {state.messages.length === 0 && !loading ? (
+            <PanelSectionRow>
+              <div className="deckling-empty">
+                {state.providers.length === 0 ? "Add a provider to start." : "Ask, look, or talk."}
+              </div>
+            </PanelSectionRow>
+          ) : (
+            state.messages.map((message) => (
+              <MessageBubble key={message.id} message={message} live={streaming && message.id === requestRef.current} />
+            ))
+          )}
+          <div ref={bottomRef} />
+          {error ? (
+            <PanelSectionRow>
+              <div className="deckling-error">{error}</div>
+            </PanelSectionRow>
+          ) : null}
+          {suggestions.map((id) => (
+            <ButtonItem key={id} layout="below" onClick={() => void look(draft, id)}>
+              {`Switch to ${id}`}
+            </ButtonItem>
+          ))}
 
-      <div className="deckling-actions">
-        {streaming ? (
-          <DeckRow layout="below" onClick={() => void stop()}>
-            Stop
-          </DeckRow>
-        ) : null}
-        <PanelSectionRow>
-          <TextField
-            key="chat-ask"
-            label="Ask"
-            value={draft}
+          {streaming ? (
+            <ButtonItem layout="below" onClick={() => void stop()}>
+              Stop
+            </ButtonItem>
+          ) : null}
+          <PanelSectionRow>
+            <TextField
+              key="chat-ask"
+              label="Ask"
+              value={draft}
+              disabled={streaming}
+              onChange={(event) => setDraft(fieldValue(event))}
+            />
+          </PanelSectionRow>
+          {streaming ? null : (
+            <ButtonItem layout="below" disabled={!providerId} onClick={() => void send()}>
+              Send
+            </ButtonItem>
+          )}
+          <ButtonItem layout="below" onClick={() => void look(draft || "What am I looking at, and what should I do next?")}>
+            Look at my screen
+          </ButtonItem>
+          <ButtonItem
+            layout="below"
             disabled={streaming}
-            onChange={(event) => setDraft(fieldValue(event))}
+            onClick={() => {
+              if (speaking) {
+                void stopTalking();
+                return;
+              }
+              if (!state.hearing.ptt_enabled) {
+                setError("Push to talk is off. Turn it on under Voice in settings.");
+                return;
+              }
+              void pushToTalk().catch((err) => setError(errorMessage(err, "Could not use the microphone.")));
+            }}
+          >
+            {speaking ? "Stop talking" : micLabel === "Mic" ? "Push to talk" : micLabel}
+          </ButtonItem>
+          <ButtonItem
+            layout="below"
+            onClick={() => {
+              void newSession().then((result) => applyOpened(result));
+            }}
+          >
+            New chat
+          </ButtonItem>
+          <ButtonItem layout="below" onClick={() => setChatsOpen(true)}>
+            Chats
+          </ButtonItem>
+          <ButtonItem layout="below" onClick={() => openSettings()}>
+            Settings
+          </ButtonItem>
+        </PanelSection>
+        {chatsOpen ? (
+          <ChatList
+            sessions={state.sessions}
+            currentId={state.current_session_id}
+            activeKey={state.game?.game_key || ""}
+            activeLabel={state.game?.name || "General"}
+            onApply={applyOpened}
+            onClose={() => setChatsOpen(false)}
           />
-        </PanelSectionRow>
-        {streaming ? null : (
-          <DeckRow layout="below" disabled={!providerId} onClick={() => void send()}>
-            Send
-          </DeckRow>
-        )}
-        <DeckRow layout="below" onClick={() => void look(draft || "What am I looking at, and what should I do next?")}>
-          Look at my screen
-        </DeckRow>
-        <DeckRow
-          layout="below"
-          disabled={streaming}
-          onClick={() => {
-            if (speaking) {
-              void stopTalking();
-              return;
-            }
-            if (!state.hearing.ptt_enabled) {
-              setError("Push to talk is off. Turn it on under Voice in settings.");
-              return;
-            }
-            void pushToTalk().catch((err) => setError(errorMessage(err, "Could not use the microphone.")));
-          }}
-        >
-          {speaking ? "Stop talking" : micLabel === "Mic" ? "Push to talk" : micLabel}
-        </DeckRow>
-        <DeckRow
-          layout="below"
-          onClick={() => {
-            void newSession().then((result) => applyOpened(result));
-          }}
-        >
-          New chat
-        </DeckRow>
-        <DeckRow layout="below" onClick={() => setChatsOpen(true)}>
-          Chats
-        </DeckRow>
-        <DeckRow layout="below" onClick={() => openSettings()}>
-          Settings
-        </DeckRow>
-      </div>
-      {chatsOpen ? (
-        <ChatList
-          sessions={state.sessions}
-          currentId={state.current_session_id}
-          activeKey={state.game?.game_key || ""}
-          activeLabel={state.game?.name || "General"}
-          onApply={applyOpened}
-          onClose={() => setChatsOpen(false)}
-        />
-      ) : null}
+        ) : null}
       </div>
     </>
   );
@@ -796,21 +836,16 @@ function MessageBubble({ message, live }: { message: ChatMessage; live: boolean 
         {message.sources && message.sources.length > 0 ? (
           <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", marginTop: "8px" }}>
             {message.sources.map((source) => (
-              <button
+              <Focusable
                 key={source.url}
-                type="button"
+                className="deckling-source"
+                focusClassName="gpfocus"
+                onActivate={() => openSource(source.url)}
+                onOKButton={() => openSource(source.url)}
                 onClick={() => openSource(source.url)}
-                style={{
-                  fontSize: "13px",
-                  padding: "4px 8px",
-                  borderRadius: "999px",
-                  border: "1px solid #7fd1c3",
-                  background: "transparent",
-                  color: "#7fd1c3",
-                }}
               >
                 {source.title || source.url}
-              </button>
+              </Focusable>
             ))}
           </div>
         ) : null}

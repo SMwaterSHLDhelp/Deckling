@@ -20,6 +20,12 @@ assert.equal(qam.includes("AI game control is off"), false);
 assert.equal(qam.includes("Opens the on-screen keyboard"), false);
 assert.equal(qam.includes("Working on your message"), false);
 assert.equal(qam.includes("Stop listening"), false);
+assert.equal(qam.includes("ButtonItem"), true);
+assert.equal(qam.includes("PanelSection"), true);
+assert.equal(qam.includes("PanelSectionRow"), true);
+assert.equal(qam.includes("DeckRow"), false);
+assert.equal(qam.includes("deckling-row"), false);
+assert.equal(qam.includes('layout="below"'), true);
 
 const settings = readFileSync(new URL("../src/settings/SettingsPage.tsx", import.meta.url), "utf8");
 assert.equal(settings.includes("Game control"), true);
