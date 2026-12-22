@@ -180,7 +180,7 @@ def test_screen_tool_is_gated_and_attaches_jpeg(tmp_path) -> None:
     assert "look_at_screen" in json.dumps(seen[1]["tools"])
 
 
-def test_model_grab_announces_before_capture_and_respects_the_toggle(tmp_path) -> None:
+def test_model_grab_announces_before_capture_and_respects_the_toggle(tmp_path, monkeypatch) -> None:
     notes: list[str] = []
     service = AssistantService(str(tmp_path / "settings"), str(tmp_path / "runtime"))
     service.screen_grabbers = [lambda _context: (_ for _ in ()).throw(CaptureError("no display"))]
@@ -198,6 +198,12 @@ def test_model_grab_announces_before_capture_and_respects_the_toggle(tmp_path) -
     assert service._offer_screen_tool(provider, "gpt-4o") is False
     service.save_voice({"screen_capture": True})
     assert service._offer_screen_tool(provider, "gpt-4o") is True
+    assert service._offer_screen_tool(provider, "qwen4") is True
+    def offline(_provider):
+        raise OSError("offline")
+
+    monkeypatch.setattr("ai_assistant.service.providers.describe_models", offline)
+    monkeypatch.setattr("ai_assistant.service.providers.probe_sees_images", lambda _provider, _model: False)
     assert service._offer_screen_tool(provider, "llama3:latest") is False
 
 

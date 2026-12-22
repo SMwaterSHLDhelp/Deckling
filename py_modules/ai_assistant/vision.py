@@ -37,12 +37,15 @@ _VISION_HINTS = (
     "qwen-vl",
     "qwen2-vl",
     "qwen2.5-vl",
+    "qwen3-vl",
     "pixtral",
     "moondream",
     "internvl",
     "vision",
 )
 _NOT_VISION = ("embedding", "whisper", "tts", "dall-e", "moderation", "transcribe", "audio")
+# Qwen3.5 and later, plus Qwen4, ship a vision encoder. Older Qwen2.5 names still need "-vl".
+_QWEN_VISION = re.compile(r"qwen-?([3-9](?:\.\d+)?|4(?:\.\d+)?)|flash-next", re.I)
 
 
 def wants_screen_look(text: str) -> bool:
@@ -59,6 +62,8 @@ def model_sees_images(model_id: str) -> bool:
     if not lower or any(word in lower for word in _NOT_VISION):
         return False
     if any(hint in lower for hint in _VISION_HINTS):
+        return True
+    if "qwen" in lower and _QWEN_VISION.search(lower):
         return True
     return "sonnet" in lower or "opus" in lower
 

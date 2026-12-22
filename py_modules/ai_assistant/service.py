@@ -881,13 +881,7 @@ class AssistantService:
             return False
         if provider.get("kind") not in TOOL_KINDS:
             return False
-        overrides = provider.get("vision_override") if isinstance(provider.get("vision_override"), dict) else {}
-        if chosen in overrides:
-            return bool(overrides[chosen])
-        if model_sees_images(chosen):
-            return True
-        if provider.get("kind") not in {"llamacpp", "custom", "ollama"}:
-            return False
+        # Same decision as Look at my screen: overrides, provider metadata, then the name.
         return self._model_can_see(provider, chosen)
 
     def _grab_for_model(self, announce: Callable[[str], None]) -> tuple[str, bytes | None]:

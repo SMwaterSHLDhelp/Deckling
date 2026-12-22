@@ -177,9 +177,17 @@ def test_llamacpp_capabilities_and_props_mark_vision_and_override_wins(tmp_path)
 
 
 def test_model_lists_accept_data_ids_and_model_names() -> None:
-    ids, _seen, auto = _models_from_openai_payload({"models": ["qwen3.8-flash-next"]}, None)
+    ids, _seen, auto = _models_from_openai_payload({"models": ["local-mystery"]}, None)
+    assert ids == ["local-mystery"]
+    assert auto["local-mystery"] == "unknown"
+    ids, seen, auto = _models_from_openai_payload({"models": ["qwen4"]}, None)
+    assert ids == ["qwen4"]
+    assert seen == ["qwen4"]
+    assert auto["qwen4"] == "yes"
+    ids, seen, auto = _models_from_openai_payload({"models": ["qwen3.8-flash-next"]}, None)
     assert ids == ["qwen3.8-flash-next"]
-    assert auto["qwen3.8-flash-next"] == "unknown"
+    assert seen == ["qwen3.8-flash-next"]
+    assert auto["qwen3.8-flash-next"] == "yes"
     ids, seen, auto = _models_from_openai_payload(
         {"data": [{"id": "openai/gpt-4o", "architecture": {"input_modalities": ["text", "image"]}}]},
         None,
@@ -200,19 +208,21 @@ def test_model_lists_accept_data_ids_and_model_names() -> None:
     assert vision_status({"id": "grok-4.7"}, None) is True
     assert vision_status({"id": "text-embedding-3-small"}, None) is False
     assert vision_status({"modalities": {"vision": False}}, None) is False
-    assert vision_status({"id": "qwen3.8-flash-next"}, None) is None
+    assert vision_status({"id": "qwen3.8-flash-next"}, None) is True
+    assert vision_status({"id": "qwen4"}, None) is True
+    assert vision_status({"id": "local-mystery"}, None) is None
 
 
 def test_auto_vision_is_the_default_and_a_probe_is_cached(tmp_path, monkeypatch) -> None:
     service = AssistantService(str(tmp_path / "settings"), str(tmp_path / "runtime"))
     saved = service.save_provider(
-        {"kind": "llamacpp", "name": "Home", "base_url": "http://127.0.0.1:9/v1", "default_model": "qwen3.8-flash-next"}
+        {"kind": "llamacpp", "name": "Home", "base_url": "http://127.0.0.1:9/v1", "default_model": "local-mystery"}
     )
     provider_id = saved["provider"]["id"]
-    assert "qwen3.8-flash-next" not in (saved["provider"].get("vision_override") or {})
+    assert "local-mystery" not in (saved["provider"].get("vision_override") or {})
 
     def describe(_provider):
-        return ModelReport(["qwen3.8-flash-next"], [], {"qwen3.8-flash-next": "unknown"})
+        return ModelReport(["local-mystery"], [], {"local-mystery": "unknown"})
 
     probes = {"n": 0}
 
@@ -222,15 +232,15 @@ def test_auto_vision_is_the_default_and_a_probe_is_cached(tmp_path, monkeypatch)
 
     monkeypatch.setattr("ai_assistant.service.providers.describe_models", describe)
     monkeypatch.setattr("ai_assistant.service.providers.probe_sees_images", probe)
-    first = service.detect_vision(provider_id, "qwen3.8-flash-next")
-    second = service.detect_vision(provider_id, "qwen3.8-flash-next")
+    first = service.detect_vision(provider_id, "local-mystery")
+    second = service.detect_vision(provider_id, "local-mystery")
     assert probes["n"] == 1
     assert first["mode"] == "auto"
     assert first["detected"] == "no"
     assert first["sees"] is False
     assert second["detected"] == "no"
 
-    turned_off = service.store.set_model_vision(provider_id, "qwen3.8-flash-next", "no")
-    assert turned_off["vision_override"]["qwen3.8-flash-next"] is False
-    cleared = service.store.set_model_vision(provider_id, "qwen3.8-flash-next", "auto")
-    assert "qwen3.8-flash-next" not in cleared["vision_override"]
+    turned_off = service.store.set_model_vision(provider_id, "local-mystery", "no")
+    assert turned_off["vision_override"]["local-mystery"] is False
+    cleared = service.store.set_model_vision(provider_id, "local-mystery", "auto")
+    assert "local-mystery" not in cleared["vision_override"]
