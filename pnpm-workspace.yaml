@@ -1,0 +1,12 @@
+peerDependencyRules:
+  ignoreMissing:
+    - react
+    - react-dom
+supportedArchitectures:
+  os:
+    - linux
+  cpu:
+    - x64
+  libc:
+    - glibc
+    - musl

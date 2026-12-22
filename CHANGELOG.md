@@ -16,6 +16,10 @@ Move items from **Unreleased** into a version section before tagging. The releas
 
 - Screen capture still shows Taking photo, and a game switch still says which game Deckling moved to. Those notices now sit in a banner at the top of the Quick Access panel, with a Working on your message banner while a reply is in flight.
 
+### Fixed
+
+- The Decky zip build works with the current builder image. That image now runs pnpm 12, and a `packageManager` pin of pnpm 9 made the container try to install pnpm 9 into a directory it cannot write. The plugin now pins pnpm 12.14.0, matching the builder, and keeps the musl Rollup binary settings in `pnpm-workspace.yaml`.
+
 ## [0.1.0-rc.19] - 2026-10-04
 
 ### Fixed

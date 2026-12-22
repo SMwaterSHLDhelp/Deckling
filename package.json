@@ -45,25 +45,5 @@
     "react-icons": "^5.3.0",
     "tslib": "^2.7.0"
   },
-  "pnpm": {
-    "peerDependencyRules": {
-      "ignoreMissing": [
-        "react",
-        "react-dom"
-      ]
-    },
-    "supportedArchitectures": {
-      "os": [
-        "linux"
-      ],
-      "cpu": [
-        "x64"
-      ],
-      "libc": [
-        "glibc",
-        "musl"
-      ]
-    }
-  },
-  "packageManager": "pnpm@9.15.9"
+  "packageManager": "pnpm@12.14.0"
 }

@@ -74,11 +74,11 @@ Restart Decky after copying the folder. The folder name inside the zip is `Deckl
 
 ## Building from source
 
-You need Node.js 20 or newer and [pnpm](https://pnpm.io) 9. The Decky builder image runs `pnpm i --frozen-lockfile` with pnpm 9, so keep the lockfile in that format. Python 3.11 or newer is enough for the tests; the Deck uses the Python that ships with Decky Loader, and this plugin stays in the standard library.
+You need Node.js 20 or newer and [pnpm](https://pnpm.io) 12. The Decky builder image runs `pnpm i --frozen-lockfile` with pnpm 12, so keep `packageManager` on the same pnpm 12 release the builder ships. Python 3.11 or newer is enough for the tests; the Deck uses the Python that ships with Decky Loader, and this plugin stays in the standard library.
 
 ```bash
 corepack enable
-corepack prepare pnpm@9.15.9 --activate
+corepack prepare pnpm@12.14.0 --activate
 pnpm install
 pnpm run build          # frontend -> dist/index.js
 pnpm run typecheck
@@ -324,6 +324,7 @@ When game control is on and the model can call tools, it gets a `game_input` act
 plugin.json          Decky metadata (name, author, api_version)
 icon.svg             small companion mark used in the README
 package.json         pnpm manifest
+pnpm-workspace.yaml  pnpm 12 install settings (peer rules and musl Rollup)
 rollup.config.js     @decky/rollup preset
 src/                 React + TypeScript Quick Access panel and settings page
 main.py              Decky Plugin class
