@@ -10,6 +10,10 @@ Move items from **Unreleased** into a version section before tagging. The releas
 
 - Quick Access actions use native Decky `ButtonItem` rows inside `PanelSection` again, with Steam padding and the controller focus highlight on Send, Look at my screen, Push to talk, New chat, Chats, and Settings.
 
+### Changed
+
+- Max tokens is no longer a Settings field. Deckling reads each model's output limit from the provider when it lists models, sends that limit on chat and vision requests, and leaves the field off when the provider does not report one. Anthropic still gets a required `max_tokens` value, using the provider limit when it is known and 4096 otherwise. Saved providers that still have an old `max_tokens` value continue to load.
+
 ## [0.1.0-rc.23] - 2026-12-21
 
 ### Fixed

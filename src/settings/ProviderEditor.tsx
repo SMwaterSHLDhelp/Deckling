@@ -22,6 +22,7 @@ import { errorMessage, withRetry } from "../retry";
 import { copyText } from "../steam";
 import type { BackendEvent, ProviderInput, ProviderKindInfo, PublicProvider } from "../types";
 import { SettingsDialog } from "./dialog";
+import { maxTokensLabel } from "./maxTokens";
 
 export interface Draft {
   id: string;
@@ -29,7 +30,6 @@ export interface Draft {
   name: string;
   base_url: string;
   default_model: string;
-  max_tokens: string;
   api_key: string;
   clear_api_key: boolean;
   oauth_client_id: string;
@@ -48,7 +48,6 @@ export function blankDraft(kind: ProviderKindInfo): Draft {
     name: kind.label,
     base_url: kind.default_base_url,
     default_model: kind.default_model,
-    max_tokens: "1024",
     api_key: "",
     clear_api_key: false,
     oauth_client_id: "",
@@ -68,7 +67,6 @@ export function draftFromProvider(provider: PublicProvider): Draft {
     name: provider.name,
     base_url: provider.base_url,
     default_model: provider.default_model,
-    max_tokens: String(provider.max_tokens),
     api_key: "",
     clear_api_key: false,
     oauth_client_id: provider.oauth_client_id,
@@ -114,6 +112,7 @@ export function ProviderEditor({
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsError, setModelsError] = useState("");
   const [modelReload, setModelReload] = useState(0);
+  const [modelMaxTokens, setModelMaxTokens] = useState<Record<string, number>>({});
   const kind = kindInfo(draft.kind);
 
   useEffect(() => {
@@ -170,6 +169,7 @@ export function ProviderEditor({
           setModelsError(message);
           setModelChoices([]);
           setVisionChoices([]);
+          setModelMaxTokens({});
           return;
         }
         const found = result.models || [];
@@ -177,6 +177,7 @@ export function ProviderEditor({
         setVisionChoices(result.vision_models || []);
         setVisionAuto(result.vision_auto || {});
         setVisionModes(result.vision_modes || {});
+        setModelMaxTokens(result.model_max_tokens || {});
         setDraft((prev) => {
           if (!prev || prev.id !== providerId || prev.default_model.trim() || found.length === 0) {
             return prev;
@@ -269,7 +270,6 @@ export function ProviderEditor({
       name,
       base_url: draft.base_url.trim(),
       default_model: draft.default_model.trim(),
-      max_tokens: Number(draft.max_tokens) || 1024,
       api_key: draft.clear_api_key ? "" : draft.api_key.trim() ? draft.api_key.trim() : null,
       oauth_client_id: draft.oauth_client_id.trim(),
       oauth_client_secret: draft.clear_oauth_secret
@@ -331,6 +331,7 @@ export function ProviderEditor({
     if (result.models && result.models.length > 0) {
       setModelChoices(result.models);
       setVisionChoices(result.vision_models || []);
+      setModelMaxTokens(result.model_max_tokens || {});
       setModelsError("");
       if (!draft.default_model) {
         setDraft({ ...draft, default_model: result.models[0] });
@@ -534,13 +535,7 @@ export function ProviderEditor({
         </DeckRow>
         </div>
         <PanelSectionRow>
-          <TextField
-            key="provider-tokens"
-            label="Max tokens"
-            mustBeNumeric
-            value={draft.max_tokens}
-            onChange={(event) => setDraft((prev) => ({ ...prev, max_tokens: fieldValue(event) }))}
-          />
+          <div>{maxTokensLabel(draft.default_model, modelMaxTokens)}</div>
         </PanelSectionRow>
         {kind && kind.oauth !== "none" && !signIn ? (
           <DeckRow layout="below" onClick={() => setSignIn(true)}>

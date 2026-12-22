@@ -14,7 +14,8 @@ export interface PublicProvider {
   name: string;
   base_url: string;
   default_model: string;
-  max_tokens: number;
+  max_tokens?: number;
+  model_max_tokens?: Record<string, number>;
   has_api_key: boolean;
   api_key_last4: string;
   oauth_client_id: string;
@@ -238,7 +239,7 @@ export interface ProviderInput {
   name: string;
   base_url: string;
   default_model: string;
-  max_tokens: number;
+  max_tokens?: number;
   api_key: string | null;
   oauth_client_id: string;
   oauth_client_secret: string | null;

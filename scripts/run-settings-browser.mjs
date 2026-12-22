@@ -182,7 +182,6 @@ try {
   await typeInto(savePage, "Name", "Home llama server");
   await typeInto(savePage, "Base URL", "http://192.168.1.20:8080/v1");
   await typeInto(savePage, "Model", "qwen-local-typed-by-hand");
-  await typeInto(savePage, "Max tokens", "2048");
   await typeInto(savePage, "API key", "secret-key-that-must-stay-put");
   const callsWhileTyping = await savePage.evaluate(() => window.__calls || []);
   if (callsWhileTyping.includes("list_models") || callsWhileTyping.includes("save_provider")) {

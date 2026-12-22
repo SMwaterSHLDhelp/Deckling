@@ -106,7 +106,7 @@ def test_openai_lists_chat_models_and_streams_completions() -> None:
     assert calls[1]["path"] == "/v1/chat/completions"
     assert posted["model"] == "chosen-model"
     assert posted["stream"] is True
-    assert posted["max_completion_tokens"] == 64
+    assert "max_completion_tokens" not in posted
     assert "max_tokens" not in posted
     assert posted["messages"][0] == {"role": "system", "content": "Be brief."}
     assert posted["messages"][1] == {"role": "user", "content": "Hi"}
@@ -131,7 +131,7 @@ def test_anthropic_uses_messages_and_splits_the_system_prompt() -> None:
     assert "authorization" not in calls[0]["headers"]
     posted = _json_body(calls[1])
     assert posted["model"] == "chosen-model"
-    assert posted["max_tokens"] == 64
+    assert posted["max_tokens"] == 4096
     assert posted["stream"] is True
     assert posted["system"] == "Be brief."
     assert posted["messages"] == [{"role": "user", "content": "Hi"}]
@@ -161,7 +161,7 @@ def test_gemini_uses_generate_content_and_an_api_key_header() -> None:
     assert "authorization" not in calls[0]["headers"]
     posted = _json_body(calls[1])
     assert posted["systemInstruction"] == {"parts": [{"text": "Be brief."}]}
-    assert posted["generationConfig"] == {"maxOutputTokens": 64}
+    assert "generationConfig" not in posted
     assert posted["contents"] == [{"role": "user", "parts": [{"text": "Hi"}]}]
 
 
@@ -181,7 +181,7 @@ def test_xai_uses_openai_chat_with_max_tokens() -> None:
     assert text == "hello"
     assert calls[0]["headers"]["authorization"] == "Bearer xai-test"
     posted = _json_body(calls[1])
-    assert posted["max_tokens"] == 64
+    assert "max_tokens" not in posted
     assert "max_completion_tokens" not in posted
     assert posted["stream"] is True
     assert posted["messages"][0]["role"] == "system"
@@ -212,7 +212,7 @@ def test_ollama_reads_tags_and_streams_chat_lines() -> None:
     posted = _json_body(chat[0])
     assert posted["model"] == "chosen-model"
     assert posted["stream"] is True
-    assert posted["options"] == {"num_predict": 64}
+    assert "options" not in posted
     assert posted["messages"][1] == {"role": "user", "content": "Hi"}
 
 
@@ -232,7 +232,7 @@ def test_llamacpp_adds_v1_and_reads_reasoning_content() -> None:
     assert calls[0]["path"] == "/v1/models"
     assert any(call["path"] == "/props" for call in calls)
     posted = _json_body(next(call for call in calls if call["path"] == "/v1/chat/completions"))
-    assert posted["max_tokens"] == 64
+    assert "max_tokens" not in posted
     assert "max_completion_tokens" not in posted
     assert posted["model"] == "chosen-model"
 
@@ -252,7 +252,7 @@ def test_custom_openai_compatible_uses_models_and_chat_completions() -> None:
     assert text == "hello"
     assert calls[0]["headers"]["authorization"] == "Bearer local-key"
     posted = _json_body(calls[1])
-    assert posted["max_tokens"] == 64
+    assert "max_tokens" not in posted
     assert posted["stream"] is True
     assert posted["model"] == "chosen-model"
     assert posted["messages"][-1]["content"] == "Hi"

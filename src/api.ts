@@ -118,7 +118,14 @@ export const moveSession = deckyCall<[sessionId: string, gameKey: string, gameLa
 export const saveChats = deckyCall<[settings: Partial<ChatSettings>], SessionResult>("save_chats");
 export const testProvider = deckyCall<
   [providerId: string],
-  OkResult & { message?: string; models?: string[]; vision_models?: string[]; status?: number; latency_ms?: number }
+  OkResult & {
+    message?: string;
+    models?: string[];
+    vision_models?: string[];
+    model_max_tokens?: Record<string, number>;
+    status?: number;
+    latency_ms?: number;
+  }
 >("test_provider");
 export const listModels = deckyCall<
   [providerId: string],
@@ -127,6 +134,7 @@ export const listModels = deckyCall<
     vision_models?: string[];
     vision_auto?: Record<string, string>;
     vision_modes?: Record<string, string>;
+    model_max_tokens?: Record<string, number>;
   }
 >("list_models");
 export const setModelVision = deckyCall<

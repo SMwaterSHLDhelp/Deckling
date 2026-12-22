@@ -17,6 +17,19 @@ from .sse import iter_json_lines, iter_sse_json
 
 ANTHROPIC_VERSION = "2023-06-01"
 _CONTEXT_MESSAGES = 40
+# Anthropic Messages requires max_tokens. 4096 is accepted by current Claude models
+# when the models list does not report a per-model output cap.
+ANTHROPIC_FALLBACK_MAX_TOKENS = 4096
+_MAX_REPORTED_TOKENS = 1_048_576
+_OUTPUT_LIMIT_KEYS = (
+    "max_completion_tokens",
+    "max_output_tokens",
+    "outputTokenLimit",
+    "output_token_limit",
+    "maxOutputTokens",
+    "max_tokens",
+    "n_predict",
+)
 
 
 def bearer_token(provider: dict[str, Any]) -> str:
@@ -42,10 +55,17 @@ def prepare_messages(provider: dict[str, Any], history: list[dict[str, str]], sy
 
 
 class ModelReport:
-    def __init__(self, ids: list[str], vision: list[str], auto: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        ids: list[str],
+        vision: list[str],
+        auto: dict[str, str] | None = None,
+        limits: dict[str, int] | None = None,
+    ) -> None:
         self.ids = ids
         self.vision = vision
         self.auto = auto or {item: ("yes" if item in vision else "unknown") for item in ids}
+        self.limits = dict(limits or {})
 
 
 def describe_models(provider: dict[str, Any]) -> ModelReport:
@@ -55,13 +75,9 @@ def describe_models(provider: dict[str, Any]) -> ModelReport:
     elif kind == "ollama":
         report = _describe_ollama_models(provider)
     elif kind == "anthropic":
-        ids = _list_anthropic_models(provider)
-        seen = [item for item in ids if vision.model_sees_images(item)]
-        report = ModelReport(ids, seen, _named_auto(ids, seen))
+        report = _describe_anthropic_models(provider)
     elif kind == "gemini":
-        ids = _list_gemini_models(provider)
-        seen = [item for item in ids if vision.model_sees_images(item)]
-        report = ModelReport(ids, seen, _named_auto(ids, seen))
+        report = _describe_gemini_models(provider)
     elif kind == "claude_code":
         ids = claude_code.list_models(provider)
         report = ModelReport(ids, [], _named_auto(ids, []))
@@ -77,6 +93,7 @@ def describe_models(provider: dict[str, Any]) -> ModelReport:
             report.ids = chat
     allowed = set(report.ids)
     report.vision = [item for item in report.vision if item in allowed]
+    report.limits = {item: report.limits[item] for item in report.ids if item in report.limits}
     return report
 
 
@@ -285,12 +302,106 @@ def _llamacpp_default_model(provider: dict[str, Any]) -> str:
     raise ValueError("llama-server did not report a loaded model. Start it with -m, or type the model id.")
 
 
-def _max_tokens(provider: dict[str, Any]) -> int:
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None or value == "":
+        return None
     try:
-        value = int(provider.get("max_tokens") or 1024)
+        number = int(value)
     except (TypeError, ValueError):
-        value = 1024
-    return max(1, min(value, 8192))
+        return None
+    if number < 1:
+        return None
+    return min(number, _MAX_REPORTED_TOKENS)
+
+
+def _num_predict_from_parameters(text: str) -> int | None:
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "num_predict":
+            return _positive_int(parts[1])
+    return None
+
+
+def output_limit_from_row(row: Any) -> int | None:
+    """Read a provider-reported max output token limit from one model object."""
+    if not isinstance(row, dict):
+        return None
+    for key in _OUTPUT_LIMIT_KEYS:
+        parsed = _positive_int(row.get(key))
+        if parsed:
+            return parsed
+    top = row.get("top_provider")
+    if isinstance(top, dict):
+        found = output_limit_from_row(top)
+        if found:
+            return found
+    for nest in ("limits", "limit", "meta", "details", "default_generation_settings"):
+        nested = row.get(nest)
+        if isinstance(nested, dict):
+            found = output_limit_from_row(nested)
+            if found:
+                return found
+    info = row.get("model_info")
+    if isinstance(info, dict):
+        for key, value in info.items():
+            lowered = str(key).lower()
+            if "context_length" in lowered or "embedding" in lowered:
+                continue
+            if any(token in lowered for token in ("max_tokens", "max_output", "num_predict", "completion_tokens")):
+                parsed = _positive_int(value)
+                if parsed:
+                    return parsed
+    params = row.get("parameters")
+    if isinstance(params, str):
+        found = _num_predict_from_parameters(params)
+        if found:
+            return found
+    return _positive_int(row.get("n_ctx"))
+
+
+def reported_max_tokens(provider: dict[str, Any], model: str) -> int | None:
+    """Provider-reported output cap for this model. Saved Settings max_tokens is ignored."""
+    limits = provider.get("model_max_tokens")
+    if not isinstance(limits, dict):
+        return None
+    chosen = str(model or "").strip()
+    if chosen and chosen in limits:
+        return _positive_int(limits.get(chosen))
+    if chosen.startswith("models/"):
+        return _positive_int(limits.get(chosen[len("models/") :]))
+    return _positive_int(limits.get(f"models/{chosen}")) if chosen else None
+
+
+def anthropic_max_tokens(provider: dict[str, Any], model: str) -> int:
+    return reported_max_tokens(provider, model) or ANTHROPIC_FALLBACK_MAX_TOKENS
+
+
+def openai_token_field(provider: dict[str, Any]) -> str:
+    return "max_completion_tokens" if provider.get("kind") == "openai" else "max_tokens"
+
+
+def apply_openai_max_tokens(body: dict[str, Any], provider: dict[str, Any], model: str) -> None:
+    limit = reported_max_tokens(provider, model)
+    if limit is not None:
+        body[openai_token_field(provider)] = limit
+
+
+def apply_gemini_max_tokens(body: dict[str, Any], provider: dict[str, Any], model: str) -> None:
+    limit = reported_max_tokens(provider, model)
+    if limit is None:
+        return
+    config = dict(body.get("generationConfig") or {})
+    config["maxOutputTokens"] = limit
+    body["generationConfig"] = config
+
+
+def apply_ollama_max_tokens(body: dict[str, Any], provider: dict[str, Any], model: str) -> None:
+    limit = reported_max_tokens(provider, model)
+    if limit is None:
+        return
+    options = dict(body.get("options") or {})
+    options["num_predict"] = limit
+    body["options"] = options
 
 
 def _looks_like_chat_model(model_id: str) -> bool:
@@ -341,8 +452,15 @@ def _merge_row(current: dict[str, Any], row: dict[str, Any]) -> None:
 def _models_from_openai_payload(
     payload: Any, props_vision: bool | None = None
 ) -> tuple[list[str], list[str], dict[str, str]]:
+    ids, seen, auto, _limits = _openai_models_and_limits(payload, props_vision)
+    return ids, seen, auto
+
+
+def _openai_models_and_limits(
+    payload: Any, props_vision: bool | None = None
+) -> tuple[list[str], list[str], dict[str, str], dict[str, int]]:
     if not isinstance(payload, dict):
-        return [], [], {}
+        return [], [], {}, {}
     data_rows = _as_rows(payload.get("data"))
     model_rows = _as_rows(payload.get("models"))
     chosen = data_rows or model_rows
@@ -359,7 +477,8 @@ def _models_from_openai_payload(
     ids = sorted(by_name)
     auto = _auto_map(by_name, props_vision)
     seen = sorted(name for name, status in auto.items() if status == "yes")
-    return ids, seen, auto
+    limits = {name: limit for name, row in by_name.items() if (limit := output_limit_from_row(row))}
+    return ids, seen, auto, limits
 
 
 def _ids_from_openai_payload(payload: Any) -> list[str]:
@@ -367,8 +486,8 @@ def _ids_from_openai_payload(payload: Any) -> list[str]:
     return ids
 
 
-def _llamacpp_props_vision(provider: dict[str, Any]) -> bool | None:
-    """llama.cpp serves ``/props`` with ``modalities.vision`` next to the server root."""
+def _llamacpp_props(provider: dict[str, Any]) -> dict[str, Any] | None:
+    """llama.cpp serves ``/props`` next to the server root."""
     if provider.get("kind") != "llamacpp":
         return None
     base = _base(provider)
@@ -381,38 +500,61 @@ def _llamacpp_props_vision(provider: dict[str, Any]) -> bool | None:
         payload = request_json("GET", join_url(root or base, "props"), headers=_auth_headers(provider), timeout=8)
     except (HttpError, OSError, ValueError):
         return None
-    modalities = payload.get("modalities") if isinstance(payload, dict) else None
-    if isinstance(modalities, dict) and "vision" in modalities:
-        return bool(modalities.get("vision"))
-    return None
+    return payload if isinstance(payload, dict) else None
 
 
-def _openai_rows(provider: dict[str, Any]) -> tuple[list[str], list[str], dict[str, str]]:
+def _limit_from_llamacpp_props(payload: dict[str, Any] | None) -> int | None:
+    if not isinstance(payload, dict):
+        return None
+    found = output_limit_from_row(payload)
+    if found:
+        return found
+    settings = payload.get("default_generation_settings")
+    if isinstance(settings, dict):
+        found = output_limit_from_row(settings)
+        if found:
+            return found
+        params = settings.get("params")
+        if isinstance(params, dict):
+            found = output_limit_from_row(params)
+            if found:
+                return found
+    return _positive_int(payload.get("n_ctx"))
+
+
+def _openai_rows(provider: dict[str, Any]) -> tuple[list[str], list[str], dict[str, str], dict[str, int]]:
     payload = request_json(
         "GET",
         join_url(_openai_root(provider), "models"),
         headers=_auth_headers(provider),
         timeout=20,
     )
-    props = _llamacpp_props_vision(provider)
-    ids, seen, auto = _models_from_openai_payload(payload, props)
-    return ids, seen, auto
+    props = _llamacpp_props(provider)
+    props_vision = None
+    modalities = props.get("modalities") if isinstance(props, dict) else None
+    if isinstance(modalities, dict) and "vision" in modalities:
+        props_vision = bool(modalities.get("vision"))
+    ids, seen, auto, limits = _openai_models_and_limits(payload, props_vision)
+    server_limit = _limit_from_llamacpp_props(props)
+    if server_limit:
+        for name in ids:
+            limits.setdefault(name, server_limit)
+    return ids, seen, auto, limits
 
 
 def _describe_openai_models(provider: dict[str, Any]) -> ModelReport:
     if provider.get("kind") in {"openai", "hermes", "xai"}:
         require_credentials(provider)
     try:
-        ids, seen, auto = _openai_rows(provider)
+        ids, seen, auto, limits = _openai_rows(provider)
     except (HttpError, OSError) as exc:
         if provider.get("kind") == "llamacpp":
             raise _explain_llamacpp(exc, provider) from exc
         raise
-    return ModelReport(ids, seen, auto)
+    return ModelReport(ids, seen, auto, limits)
 
 
-def _ollama_show_status(provider: dict[str, Any], name: str) -> bool | None:
-    """Ollama /api/show capabilities. None when the server does not say."""
+def _ollama_show(provider: dict[str, Any], name: str) -> dict[str, Any] | None:
     try:
         payload = request_json(
             "POST",
@@ -423,14 +565,7 @@ def _ollama_show_status(provider: dict[str, Any], name: str) -> bool | None:
         )
     except (HttpError, OSError, ValueError):
         return None
-    if not isinstance(payload, dict):
-        return None
-    if vision.capabilities_see_images(payload.get("capabilities")):
-        return True
-    capabilities = payload.get("capabilities")
-    if isinstance(capabilities, list) and capabilities:
-        return False
-    return None
+    return payload if isinstance(payload, dict) else None
 
 
 def _describe_ollama_models(provider: dict[str, Any]) -> ModelReport:
@@ -447,19 +582,31 @@ def _describe_ollama_models(provider: dict[str, Any]) -> ModelReport:
                 if isinstance(name, str) and name:
                     by_name[name] = row
     auto = _auto_map(by_name, None)
+    limits = {name: limit for name, row in by_name.items() if (limit := output_limit_from_row(row))}
     checked = 0
     for name, status in list(auto.items()):
-        if status != "unknown" or checked >= 6:
+        need_vision = status == "unknown"
+        need_limit = name not in limits
+        if (not need_vision and not need_limit) or checked >= 6:
             continue
         checked += 1
-        shown = _ollama_show_status(provider, name)
-        if shown is True:
-            auto[name] = "yes"
-        elif shown is False:
-            auto[name] = "no"
+        shown = _ollama_show(provider, name)
+        if shown is None:
+            continue
+        if need_vision:
+            if vision.capabilities_see_images(shown.get("capabilities")):
+                auto[name] = "yes"
+            else:
+                capabilities = shown.get("capabilities")
+                if isinstance(capabilities, list) and capabilities:
+                    auto[name] = "no"
+        if need_limit:
+            limit = output_limit_from_row(shown)
+            if limit:
+                limits[name] = limit
     ids = sorted(by_name)
     seen = sorted(name for name, status in auto.items() if status == "yes")
-    return ModelReport(ids, seen, auto)
+    return ModelReport(ids, seen, auto, limits)
 
 
 def _xai_http_message(exc: HttpError) -> str:
@@ -482,6 +629,10 @@ def _list_openai_models(provider: dict[str, Any]) -> list[str]:
 
 
 def _list_anthropic_models(provider: dict[str, Any]) -> list[str]:
+    return _describe_anthropic_models(provider).ids
+
+
+def _describe_anthropic_models(provider: dict[str, Any]) -> ModelReport:
     token = require_credentials(provider)
     headers = {
         "x-api-key": token,
@@ -489,31 +640,49 @@ def _list_anthropic_models(provider: dict[str, Any]) -> list[str]:
     }
     payload = request_json("GET", join_url(_base(provider), "v1/models"), headers=headers, timeout=20)
     rows = payload.get("data") if isinstance(payload, dict) else None
-    if not isinstance(rows, list):
-        return []
-    found = [row["id"] for row in rows if isinstance(row, dict) and isinstance(row.get("id"), str)]
-    return sorted(set(found))
+    limits: dict[str, int] = {}
+    found: list[str] = []
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+                continue
+            found.append(row["id"])
+            limit = output_limit_from_row(row)
+            if limit:
+                limits[row["id"]] = limit
+    ids = sorted(set(found))
+    seen = [item for item in ids if vision.model_sees_images(item)]
+    return ModelReport(ids, seen, _named_auto(ids, seen), limits)
 
 
 def _list_gemini_models(provider: dict[str, Any]) -> list[str]:
+    return _describe_gemini_models(provider).ids
+
+
+def _describe_gemini_models(provider: dict[str, Any]) -> ModelReport:
     headers = _gemini_headers(provider)
     payload = request_json("GET", join_url(_base(provider), "models"), headers=headers, timeout=20)
     rows = payload.get("models") if isinstance(payload, dict) else None
-    if not isinstance(rows, list):
-        return []
     found: list[str] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        methods = row.get("supportedGenerationMethods") or []
-        if methods and "generateContent" not in methods:
-            continue
-        name = str(row.get("name") or "")
-        if name.startswith("models/"):
-            name = name[len("models/") :]
-        if name:
-            found.append(name)
-    return sorted(set(found))
+    limits: dict[str, int] = {}
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            methods = row.get("supportedGenerationMethods") or []
+            if methods and "generateContent" not in methods:
+                continue
+            name = str(row.get("name") or "")
+            if name.startswith("models/"):
+                name = name[len("models/") :]
+            if name:
+                found.append(name)
+                limit = output_limit_from_row(row)
+                if limit:
+                    limits[name] = limit
+    ids = sorted(set(found))
+    seen = [item for item in ids if vision.model_sees_images(item)]
+    return ModelReport(ids, seen, _named_auto(ids, seen), limits)
 
 
 def _list_ollama_models(provider: dict[str, Any]) -> list[str]:
@@ -621,14 +790,13 @@ def _iter_openai(
 ) -> Iterator[str]:
     if provider.get("kind") in {"openai", "hermes", "xai"}:
         require_credentials(provider)
-    token_field = "max_completion_tokens" if provider.get("kind") == "openai" else "max_tokens"
     outbound = vision.retain_latest_image(messages, multiple=vision.keeps_multiple_images(str(provider.get("kind") or "")))
-    body = {
+    body: dict[str, Any] = {
         "model": model,
         "messages": vision.openai_messages(outbound, image),
         "stream": True,
-        token_field: _max_tokens(provider),
     }
+    apply_openai_max_tokens(body, provider, model)
     encoded = json.dumps(body).encode("utf-8")
     timeout = 300 if provider.get("kind") == "xai" else 120
     try:
@@ -681,7 +849,7 @@ def _iter_anthropic(
         raise ValueError("Nothing to send")
     body: dict[str, Any] = {
         "model": model,
-        "max_tokens": _max_tokens(provider),
+        "max_tokens": anthropic_max_tokens(provider, model),
         "messages": conv,
         "stream": True,
     }
@@ -733,8 +901,8 @@ def _iter_gemini(
         raise ValueError("Nothing to send")
     body: dict[str, Any] = {
         "contents": contents,
-        "generationConfig": {"maxOutputTokens": _max_tokens(provider)},
     }
+    apply_gemini_max_tokens(body, provider, model)
     if system:
         body["systemInstruction"] = {"parts": [{"text": system}]}
     safe_model = urllib.parse.quote(model, safe="")
@@ -769,12 +937,12 @@ def _iter_ollama(
     image: bytes | None = None,
 ) -> Iterator[str]:
     outbound = vision.retain_latest_image(messages, multiple=False)
-    body = {
+    body: dict[str, Any] = {
         "model": model,
         "messages": vision.ollama_messages(outbound, image),
         "stream": True,
-        "options": {"num_predict": _max_tokens(provider)},
     }
+    apply_ollama_max_tokens(body, provider, model)
     lines = iter_lines(
         "POST",
         join_url(_base(provider), "api/chat"),
