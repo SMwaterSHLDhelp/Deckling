@@ -17,8 +17,11 @@ from .providers import (
     _base,
     _gemini_headers,
     _llamacpp_default_model,
-    _max_tokens,
     _openai_root,
+    anthropic_max_tokens,
+    apply_gemini_max_tokens,
+    apply_ollama_max_tokens,
+    apply_openai_max_tokens,
     require_credentials,
 )
 from .sse import iter_json_lines, iter_sse_json
@@ -378,7 +381,6 @@ def _openai_tools(
 ) -> Iterator[str]:
     if provider.get("kind") in {"openai", "hermes", "xai"}:
         require_credentials(provider)
-    token_field = "max_completion_tokens" if provider.get("kind") == "openai" else "max_tokens"
     specs = tool_spec(include_web=include_web, include_screen=screen is not None, include_input=include_input)
     allowed = {spec["name"] for spec in specs}
     tools = [{"type": "function", "function": spec} for spec in specs]
@@ -394,8 +396,8 @@ def _openai_tools(
             "messages": retain_latest_image(working, multiple=keeps_multiple_images(str(provider.get("kind") or ""))),
             "stream": True,
             "tools": tools,
-            token_field: _max_tokens(provider),
         }
+        apply_openai_max_tokens(body, provider, model)
         text, calls, reasoning = yield from _stream_openai(
             provider, url, body, timeout, cancel, emit=False, notify=notify
         )
@@ -443,8 +445,8 @@ def _openai_tools(
         "model": model,
         "messages": retain_latest_image(working, multiple=keeps_multiple_images(str(provider.get("kind") or ""))),
         "stream": True,
-        token_field: _max_tokens(provider),
     }
+    apply_openai_max_tokens(body, provider, model)
     yield from _stream_openai(provider, url, body, timeout, cancel, notify=notify)
 
 
@@ -569,7 +571,7 @@ def _anthropic_tools(
             return
         body: dict[str, Any] = {
             "model": model,
-            "max_tokens": _max_tokens(provider),
+            "max_tokens": anthropic_max_tokens(provider, model),
             "messages": conv,
             "tools": tools,
             "stream": True,
@@ -693,8 +695,8 @@ def _gemini_tools(
         body: dict[str, Any] = {
             "contents": contents,
             "tools": [{"functionDeclarations": declarations}],
-            "generationConfig": {"maxOutputTokens": _max_tokens(provider)},
         }
+        apply_gemini_max_tokens(body, provider, model)
         if system:
             body["systemInstruction"] = {"parts": [{"text": system}]}
         text, calls = yield from _stream_gemini(provider, url, body, cancel)
@@ -802,8 +804,8 @@ def _ollama_tools(
             "messages": working,
             "stream": True,
             "tools": tools,
-            "options": {"num_predict": _max_tokens(provider)},
         }
+        apply_ollama_max_tokens(body, provider, model)
         text, calls = yield from _stream_ollama(provider, url, body, cancel)
         if not calls:
             return

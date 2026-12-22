@@ -85,8 +85,22 @@ def test_plugin_callables_add_update_and_delete_a_provider(tmp_path) -> None:
         assert updated["provider"]["name"] == "LAN llama"
         assert updated["provider"]["base_url"] == "http://192.168.1.20:8080/v1"
         assert updated["provider"]["default_model"] == "qwen"
-        assert updated["provider"]["max_tokens"] == 512
         assert updated["provider"]["has_api_key"] is True
+
+        without_limit = await plugin.save_provider(
+            {
+                "id": provider["id"],
+                "kind": "llamacpp",
+                "name": "LAN llama",
+                "base_url": "http://192.168.1.20:8080/v1",
+                "default_model": "qwen",
+                "api_key": None,
+                "oauth_client_id": "",
+                "oauth_client_secret": None,
+            }
+        )
+        assert without_limit["ok"] is True
+        assert without_limit["provider"]["default_model"] == "qwen"
 
         missing = await plugin.save_provider(
             {"id": "missing", "kind": "ollama", "name": "Nope", "base_url": "http://127.0.0.1:11434"}

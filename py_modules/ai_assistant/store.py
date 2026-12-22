@@ -260,12 +260,6 @@ class Store:
             model = str(raw_model).strip()
         if len(model) > 200:
             raise ValueError("Model id is too long")
-        try:
-            max_tokens = int(incoming.get("max_tokens") or 1024)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("Max tokens must be a number") from exc
-        max_tokens = max(1, min(max_tokens, 8192))
-
         with self._lock:
             config = self.load_config()
             providers: list[dict[str, Any]] = list(config["providers"])
@@ -281,7 +275,6 @@ class Store:
                     "name": name,
                     "base_url": base_url,
                     "default_model": model,
-                    "max_tokens": max_tokens,
                     "api_key": _merge_secret(incoming.get("api_key"), str(record.get("api_key") or "")),
                     "oauth_client_id": str(
                         incoming.get("oauth_client_id")
@@ -297,6 +290,18 @@ class Store:
                     "oauth_expires_at": int(record.get("oauth_expires_at") or 0),
                 }
             )
+            # Old configs may still carry a manual max_tokens. Keep the field if it
+            # is already stored or an older client sends it, but never require it.
+            if "max_tokens" in incoming:
+                kept = _legacy_max_tokens(incoming.get("max_tokens"))
+                if kept is not None:
+                    record["max_tokens"] = kept
+            elif existing and "max_tokens" in existing:
+                kept = _legacy_max_tokens(existing.get("max_tokens"))
+                if kept is not None:
+                    record["max_tokens"] = kept
+            if existing and isinstance(existing.get("model_max_tokens"), dict):
+                record["model_max_tokens"] = _model_max_tokens(existing.get("model_max_tokens"))
             if existing:
                 providers = [record if item.get("id") == record["id"] else item for item in providers]
             else:
@@ -307,6 +312,24 @@ class Store:
                 config["default_model"] = record["default_model"]
             self.save_config(config)
             return record
+
+    def set_model_limits(self, provider_id: str, limits: dict[str, int], listed: list[str] | None = None) -> dict[str, Any]:
+        cleaned = _model_max_tokens(limits)
+        listed_ids = {str(item).strip() for item in (listed or []) if str(item).strip()}
+        with self._lock:
+            config = self.load_config()
+            providers: list[dict[str, Any]] = list(config["providers"])
+            existing = next((item for item in providers if item.get("id") == provider_id), None)
+            if existing is None:
+                raise ValueError("That provider no longer exists")
+            previous = _model_max_tokens(existing.get("model_max_tokens"))
+            if listed_ids:
+                previous = {name: value for name, value in previous.items() if name not in listed_ids}
+            previous.update(cleaned)
+            existing["model_max_tokens"] = previous
+            config["providers"] = providers
+            self.save_config(config)
+            return existing
 
     def set_model_vision(self, provider_id: str, model: str, enabled: object) -> dict[str, Any]:
         chosen = str(model or "").strip()
@@ -793,6 +816,36 @@ def _vision_mode(value: object) -> str:
     return "auto"
 
 
+def _legacy_max_tokens(value: Any) -> int | None:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    if number < 1:
+        return None
+    return max(1, min(number, 8192))
+
+
+def _model_max_tokens(value: Any) -> dict[str, int]:
+    found: dict[str, int] = {}
+    if not isinstance(value, dict):
+        return found
+    for key, raw in value.items():
+        model = str(key or "").strip()[:200]
+        if not model:
+            continue
+        try:
+            number = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if number < 1:
+            continue
+        found[model] = min(number, 1_048_576)
+        if len(found) >= 200:
+            break
+    return found
+
+
 def _vision_override(value: Any) -> dict[str, bool]:
     if not isinstance(value, dict):
         return {}
@@ -820,7 +873,8 @@ def public_provider(record: dict[str, Any]) -> dict[str, Any]:
         "name": record.get("name") or "",
         "base_url": record.get("base_url") or "",
         "default_model": record.get("default_model") or "",
-        "max_tokens": int(record.get("max_tokens") or 1024),
+        "max_tokens": _legacy_max_tokens(record.get("max_tokens")) or 1024,
+        "model_max_tokens": _model_max_tokens(record.get("model_max_tokens")),
         "has_api_key": bool(api_key),
         "api_key_last4": last4(api_key),
         "oauth_client_id": record.get("oauth_client_id") or "",

@@ -359,6 +359,7 @@ class AssistantService:
             return {**_fail(message), "status": status, "latency_ms": elapsed}
         elapsed = _elapsed_ms(started)
         self.host.info("Connection test ok kind=%s models=%s", provider.get("kind"), len(models))
+        self.store.set_model_limits(provider_id, report.limits, models)
         preview = models[:50]
         if preview:
             detail = f"Connected. {len(models)} model{'s' if len(models) != 1 else ''} available."
@@ -371,6 +372,7 @@ class AssistantService:
             "message": message,
             "models": preview,
             "vision_models": vision_ids(preview, provider, seen),
+            "model_max_tokens": {item: report.limits[item] for item in preview if item in report.limits},
             "status": 200,
             "latency_ms": elapsed,
         }
@@ -405,12 +407,14 @@ class AssistantService:
         }
         detail = f"Connected. {len(models)} model{'s' if len(models) != 1 else ''} available."
         self.store.set_connection(provider_id, "connected", detail)
+        self.store.set_model_limits(provider_id, report.limits, models)
         return {
             "ok": True,
             "models": shown,
             "vision_models": vision_ids(shown, provider, seen),
             "vision_auto": auto,
             "vision_modes": modes,
+            "model_max_tokens": {item: report.limits[item] for item in shown if item in report.limits},
         }
 
     def start_chat(
@@ -1040,6 +1044,20 @@ class AssistantService:
             provider = self.store.get_provider(provider_id)
         return provider
 
+    def _ensure_model_limits(self, provider: dict[str, Any]) -> dict[str, Any]:
+        """Refresh provider model limits once when this provider has never stored them."""
+        if isinstance(provider.get("model_max_tokens"), dict):
+            return provider
+        provider_id = str(provider.get("id") or "")
+        if not provider_id:
+            return provider
+        try:
+            report = providers.describe_models(provider)
+        except (HttpError, ValueError, OSError, ClaudeCodeError):
+            return provider
+        self.store.set_model_limits(provider_id, report.limits, report.ids)
+        return self.store.get_provider(provider_id)
+
     def _refresh_if_needed(self, provider: dict[str, Any]) -> dict[str, Any] | None:
         try:
             fields = oauth.refresh_access_token(provider)
@@ -1217,6 +1235,7 @@ class AssistantService:
         meta: dict[str, Any] = {}
         try:
             provider = await self._provider_ready(provider_id)
+            provider = await asyncio.to_thread(self._ensure_model_limits, provider)
             chosen = model.strip() or str(provider.get("default_model") or "")
             config = self.store.load_config()
             _data, current = self.store.ensure_session()

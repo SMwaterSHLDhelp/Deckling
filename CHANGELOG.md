@@ -13,6 +13,10 @@ Move items from **Unreleased** into a version section before tagging. The releas
 - After a wake word, Deckling keeps the same microphone capture open and records the command from that stream, then starts listening again. The Settings input-level meter no longer opens a second `parec`/`pw-record` while wake listening, recording, or a wake test already owns the mic. That second capture, plus killing and reopening the device after every trigger, made the mic intermittent after the first successful wake.
 - Quick Access actions use native Decky `ButtonItem` rows inside `PanelSection` again, with Steam padding and the controller focus highlight on Send, Look at my screen, Push to talk, New chat, Chats, and Settings.
 
+### Changed
+
+- Max tokens is no longer a Settings field. Deckling reads each model's output limit from the provider when it lists models, sends that limit on chat and vision requests, and leaves the field off when the provider does not report one. Anthropic still gets a required `max_tokens` value, using the provider limit when it is known and 4096 otherwise. Saved providers that still have an old `max_tokens` value continue to load.
+
 ## [0.1.0-rc.23] - 2026-12-21
 
 ### Fixed

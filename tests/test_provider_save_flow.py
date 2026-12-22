@@ -93,3 +93,7 @@ def test_settings_rows_activate_from_the_gamepad_and_from_touch() -> None:
     assert "Save provider" in editor
     assert "Change type" in editor
     assert "typeLocked" in editor
+    assert 'label="Max tokens"' not in editor
+    assert "maxTokensLabel" in editor
+    labels = (root / "settings" / "maxTokens.ts").read_text(encoding="utf-8")
+    assert "Max tokens: Auto (from provider)" in labels
