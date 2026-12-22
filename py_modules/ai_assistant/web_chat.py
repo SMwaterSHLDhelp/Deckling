@@ -35,7 +35,10 @@ _HINT = (
     "Prefer Fandom or wiki.gg, PCGamingWiki, Steam guides, and the Steam store."
 )
 _SCREEN_HINT = (
-    "You can call look_at_screen when a screenshot would answer the question. "
+    "You CAN look at the user's Steam Deck screen. "
+    "Call look_at_screen whenever the question depends on what is currently displayed, "
+    "including when they ask what you see, what is on screen, or how to do what they see. "
+    "Do not say you cannot see the screen. Call look_at_screen and answer from the screenshot. "
     "The app shows a Taking photo banner before it captures, so the shot is never silent."
 )
 _INPUT_HINT = (
@@ -162,6 +165,11 @@ class GameInput:
 
 
 _TOOL_TAG = re.compile(r"<(?:tool_call|function_call)>\s*(.*?)\s*</(?:tool_call|function_call)>", re.I | re.S)
+_FUNCTION_NAME = re.compile(r"<function\s*=\s*['\"]?([A-Za-z0-9_.-]+)", re.I)
+_PARAMETER = re.compile(
+    r"<parameter\s*=\s*['\"]?([A-Za-z0-9_.-]+)['\"]?\s*>(.*?)(?=(?:</parameter>)|<parameter\s*=|</function>|$)",
+    re.I | re.S,
+)
 _INTENT = re.compile(
     r"(look(?:ing)? (?:it |this |that |them )?up"
     r"|let me (?:search|look)"
@@ -172,11 +180,40 @@ _INTENT = re.compile(
 )
 
 
+def _coerce_argument(raw: str) -> Any:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return text
+
+
+def _payload_from_tool_blob(blob: str) -> dict[str, Any]:
+    """JSON tool tags, plus Qwen3.5/Qwen4 XML: <function=name><parameter=key>value."""
+    payload = _loads(blob)
+    if payload.get("name") or isinstance(payload.get("function"), dict):
+        return payload
+    name_match = _FUNCTION_NAME.search(blob or "")
+    if not name_match:
+        return payload
+    arguments: dict[str, Any] = {}
+    for match in _PARAMETER.finditer(blob or ""):
+        arguments[match.group(1)] = _coerce_argument(match.group(2))
+    return {"name": name_match.group(1), "arguments": arguments}
+
+
 def text_tool_calls(blob: str, allowed: set[str] | None = None) -> list[dict[str, str]]:
-    """Qwen and Hermes put calls in `<tool_call>{...}</tool_call>` instead of tool_calls."""
+    """Qwen and Hermes put calls in `<tool_call>` tags instead of tool_calls."""
     found: list[dict[str, str]] = []
-    for match in _TOOL_TAG.finditer(blob or ""):
-        payload = _loads(match.group(1))
+    source = blob or ""
+    bodies = [match.group(1) for match in _TOOL_TAG.finditer(source)]
+    if not bodies and _FUNCTION_NAME.search(source):
+        bodies = [source]
+    names = allowed or {"web_search", "fetch_page"}
+    for body in bodies:
+        payload = _payload_from_tool_blob(body)
         name = str(payload.get("name") or "")
         arguments: Any = payload.get("arguments", payload.get("parameters", payload.get("args")))
         function = payload.get("function")
@@ -184,7 +221,6 @@ def text_tool_calls(blob: str, allowed: set[str] | None = None) -> list[dict[str
             name = name or str(function.get("name") or "")
             if arguments is None:
                 arguments = function.get("arguments")
-        names = allowed or {"web_search", "fetch_page"}
         if name not in names:
             continue
         if isinstance(arguments, str):
@@ -464,12 +500,26 @@ def _absorb_tool(calls: dict[int, dict[str, str]], tool: dict[str, Any]) -> None
     if not isinstance(function, dict):
         return
     if function.get("name"):
-        slot["name"] += str(function["name"])
+        piece = str(function["name"])
+        current = slot["name"]
+        if not current or piece == current:
+            slot["name"] = piece or current
+        elif piece.startswith(current):
+            slot["name"] = piece
+        elif not current.startswith(piece):
+            slot["name"] = current + piece
     arguments = function.get("arguments")
     if isinstance(arguments, dict):
         slot["arguments"] = json.dumps(arguments, ensure_ascii=False)
     elif arguments:
-        slot["arguments"] += str(arguments)
+        piece = str(arguments)
+        current = slot["arguments"]
+        if not current or piece == current:
+            slot["arguments"] = piece or current
+        elif piece.startswith(current):
+            slot["arguments"] = piece
+        elif not current.startswith(piece):
+            slot["arguments"] += piece
 
 
 def _stream_openai(
@@ -790,10 +840,9 @@ def _ollama_tools(
     include_input: bool = False,
     max_rounds: int = _MAX_ROUNDS,
 ) -> Iterator[str]:
-    tools = [
-        {"type": "function", "function": spec}
-        for spec in tool_spec(include_web=include_web, include_screen=screen is not None, include_input=include_input)
-    ]
+    specs = tool_spec(include_web=include_web, include_screen=screen is not None, include_input=include_input)
+    allowed = {spec["name"] for spec in specs}
+    tools = [{"type": "function", "function": spec} for spec in specs]
     working = list(messages)
     url = join_url(_base(provider), "api/chat")
     for _round in range(max_rounds):
@@ -806,11 +855,24 @@ def _ollama_tools(
             "tools": tools,
         }
         apply_ollama_max_tokens(body, provider, model)
-        text, calls = yield from _stream_ollama(provider, url, body, cancel)
-        if not calls:
+        text, calls, reasoning = _stream_ollama(provider, url, body, cancel)
+        parsed = [
+            {"id": call.get("id") or "", "function": call.get("function") or {}}
+            for call in calls
+            if isinstance(call, dict)
+        ]
+        if not parsed:
+            parsed = [
+                {"id": item["id"], "function": {"name": item["name"], "arguments": item["arguments"]}}
+                for item in text_tool_calls(text, allowed) + text_tool_calls(reasoning, allowed)
+            ]
+        if not parsed:
+            visible = _without_tool_tags(text)
+            if visible:
+                yield visible
             return
-        working.append({"role": "assistant", "content": text, "tool_calls": calls})
-        for call in calls:
+        working.append({"role": "assistant", "content": text, "tool_calls": parsed})
+        for call in parsed:
             function = call.get("function") or {}
             name = str(function.get("name") or "")
             result = execute(name, _loads(function.get("arguments")))
@@ -824,6 +886,18 @@ def _ollama_tools(
                         "images": [_jpeg_b64(image)],
                     }
                 )
+    if cancel.is_set():
+        return
+    body = {
+        "model": model,
+        "messages": working,
+        "stream": True,
+    }
+    apply_ollama_max_tokens(body, provider, model)
+    text, _calls, _reasoning = _stream_ollama(provider, url, body, cancel)
+    visible = _without_tool_tags(text)
+    if visible:
+        yield visible
 
 
 def _stream_ollama(
@@ -831,9 +905,10 @@ def _stream_ollama(
     url: str,
     body: dict[str, Any],
     cancel: threading.Event,
-) -> Iterator[str]:
+) -> tuple[str, list[dict[str, Any]], str]:
     calls: list[dict[str, Any]] = []
     text_parts: list[str] = []
+    reasoning_parts: list[str] = []
     lines = iter_lines(
         "POST",
         url,
@@ -854,10 +929,12 @@ def _stream_ollama(
             content = message.get("content")
             if isinstance(content, str) and content:
                 text_parts.append(content)
-                yield content
+            thinking = message.get("thinking") or message.get("reasoning")
+            if isinstance(thinking, str) and thinking:
+                reasoning_parts.append(thinking)
             for call in message.get("tool_calls") or []:
                 if isinstance(call, dict):
                     calls.append(call)
         if event.get("done"):
             break
-    return "".join(text_parts), calls
+    return "".join(text_parts), calls, "".join(reasoning_parts)
