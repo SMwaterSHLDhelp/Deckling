@@ -81,9 +81,21 @@ def _prefer_cpu_provider() -> None:
     except Exception:
         return
     original = ort.InferenceSession
+    cpu = ["CPUExecutionProvider"]
+
+    # openWakeWord's feature models pass CUDA first. setdefault() would leave
+    # that list unchanged, so the session still asks for a missing GPU provider.
+    if isinstance(original, type):
+        class CpuInferenceSession(original):
+            def __init__(self, *args, **kwargs):
+                kwargs["providers"] = cpu
+                super().__init__(*args, **kwargs)
+
+        ort.InferenceSession = CpuInferenceSession
+        return
 
     def session(*args, **kwargs):
-        kwargs.setdefault("providers", ["CPUExecutionProvider"])
+        kwargs["providers"] = cpu
         return original(*args, **kwargs)
 
     ort.InferenceSession = session
@@ -179,8 +191,50 @@ def _failure_text(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {text}"[:300]
 
 
+def start_stderr_drain(proc: Any, limit: int = STDERR_READ_LIMIT) -> None:
+    """Keep a PIPE stderr from filling while the parent is blocked on stdout.
+
+    rc.22 switched the wake worker from DEVNULL to PIPE so a real crash could
+    be reported. The listen loop only reads stdout, so a full stderr pipe
+    stalls the worker and wake detection never fires.
+    """
+    stream = getattr(proc, "stderr", None)
+    if stream is None or getattr(proc, "_deckling_stderr_thread", None) is not None:
+        return
+    buf = bytearray()
+    proc._deckling_stderr = buf
+
+    def reader() -> None:
+        try:
+            while True:
+                chunk = stream.read(1024)
+                if not chunk:
+                    break
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8", "replace")
+                remain = limit - len(buf)
+                if remain > 0:
+                    buf.extend(bytes(chunk)[:remain])
+        except Exception:
+            return
+
+    thread = threading.Thread(target=reader, name="deckling-stderr", daemon=True)
+    proc._deckling_stderr_thread = thread
+    thread.start()
+
+
 def read_proc_stderr(proc: Any, limit: int = STDERR_READ_LIMIT) -> str:
     """Read a bounded stderr dump from a worker or capture process."""
+    collected = getattr(proc, "_deckling_stderr", None)
+    thread = getattr(proc, "_deckling_stderr_thread", None)
+    if collected is not None:
+        if thread is not None:
+            try:
+                thread.join(timeout=0.4)
+            except Exception:
+                pass
+        raw = bytes(collected)[:limit]
+        return raw.decode("utf-8", "replace")
     stream = getattr(proc, "stderr", None)
     if stream is None:
         return ""
@@ -495,11 +549,19 @@ class HearingEngine:
             cleaned["wake_model"] = "hey_jarvis"
         if "stt_model" in cleaned and cleaned["stt_model"] not in STT_MODELS:
             cleaned["stt_model"] = "tiny.en"
+        before = self.public()
         self.store.update_hearing(cleaned)
-        if self.autostart and self.public()["wake_enabled"]:
-            self.start()
-        elif not self.public()["wake_enabled"]:
+        after = self.public()
+        listen_changed = any(before.get(key) != after.get(key) for key in ("wake_model", "sensitivity", "mic_source"))
+        if not after["wake_enabled"]:
             self.stop()
+        elif self.autostart:
+            # The listen loop reads model, mic, and threshold when a cycle
+            # starts. If a cycle is blocked waiting for the wake word, a
+            # settings change would otherwise sit unused until the next wake.
+            if listen_changed and self._thread is not None and self._thread.is_alive():
+                self.stop()
+            self.start()
         return self.public()
 
     def set_activity(self, game_running: bool, sleeping: bool) -> dict[str, Any]:
@@ -525,6 +587,11 @@ class HearingEngine:
     def stop(self) -> None:
         self._stop.set()
         self._stop_procs()
+        thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2)
+        if thread is self._thread:
+            self._thread = None
         self._set_phase("off", "")
 
     def begin_ptt(self) -> None:
@@ -784,11 +851,14 @@ class HearingEngine:
         env = os.environ.copy()
         env.pop("LD_LIBRARY_PATH", None)
         env["PYTHONPATH"] = self._target()
+        env["PYTHONUNBUFFERED"] = "1"
         env["DECKLING_WAKE_MODEL"] = model
         env["DECKLING_MODEL_DIR"] = os.path.dirname(model)
         env["DECKLING_WAKE_THRESHOLD"] = str(threshold_for(self.public()["sensitivity"]))
+        env.pop("DECKLING_WAKE_REPORT", None)
         capture, capture_env = capture_command(self.which, source=self._input_source())
         mic = self.popen(capture, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=capture_env)
+        start_stderr_drain(mic)
         brain = self.popen(
             self._argv(worker),
             stdin=mic.stdout,
@@ -797,24 +867,25 @@ class HearingEngine:
             env=env,
             start_new_session=True,
         )
+        start_stderr_drain(brain)
+        self._close_pipe(getattr(mic, "stdout", None))
         with self._lock:
             self._procs.extend([mic, brain])
         try:
             assert brain.stdout is not None
-            line = brain.stdout.readline()
-            if not line or self._stop.is_set():
-                if not line and not self._stop.is_set():
+            while not self._stop.is_set():
+                line = brain.stdout.readline()
+                if not line:
                     self._note_mic_error(mic)
                     self._note_worker_error(brain)
-                return False
-            try:
-                payload = json.loads(line.decode("utf-8", "replace"))
-            except (UnicodeError, json.JSONDecodeError, ValueError):
-                return False
-            woke = bool(isinstance(payload, dict) and payload.get("wake"))
-            if not woke:
-                self._note_mic_error(mic)
-            return woke
+                    return False
+                try:
+                    payload = json.loads(line.decode("utf-8", "replace"))
+                except (UnicodeError, json.JSONDecodeError, ValueError):
+                    continue
+                if isinstance(payload, dict) and payload.get("wake"):
+                    return True
+            return False
         finally:
             self._stop_procs()
 
@@ -889,6 +960,7 @@ class HearingEngine:
         env = os.environ.copy()
         env.pop("LD_LIBRARY_PATH", None)
         env["PYTHONPATH"] = self._target()
+        env["PYTHONUNBUFFERED"] = "1"
         env["DECKLING_WAKE_MODEL"] = model
         env["DECKLING_MODEL_DIR"] = os.path.dirname(model)
         env["DECKLING_WAKE_THRESHOLD"] = str(threshold_for(self.public()["sensitivity"]))
@@ -899,6 +971,7 @@ class HearingEngine:
             self.report_failure(exc)
             return
         mic = self.popen(capture, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=capture_env)
+        start_stderr_drain(mic)
         brain = self.popen(
             self._argv(worker),
             stdin=mic.stdout,
@@ -907,6 +980,8 @@ class HearingEngine:
             env=env,
             start_new_session=True,
         )
+        start_stderr_drain(brain)
+        self._close_pipe(getattr(mic, "stdout", None))
         with self._lock:
             self._procs.extend([mic, brain])
         deadline = time.monotonic() + 15
@@ -1141,6 +1216,15 @@ class HearingEngine:
         text = f"{message} ({percent}%)"
         self.store.update_hearing({"install_message": text[:500], "install_progress": float(fraction)})
         self.notify({"type": "hearing", "phase": "install", "message": text, "progress": fraction})
+
+    def _close_pipe(self, stream: Any) -> None:
+        closer = getattr(stream, "close", None)
+        if not callable(closer):
+            return
+        try:
+            closer()
+        except Exception:
+            return
 
     def _stop_procs(self) -> None:
         with self._lock:

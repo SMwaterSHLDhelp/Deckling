@@ -443,7 +443,7 @@ export function SettingsPage({ layout = "stack" }: { layout?: "stack" | "tabs" }
     <div id="deckling-voice">
       <HearingSection
         hearing={state.hearing}
-        onHearing={(hearing) => setState((prev) => ({ ...prev, hearing }))}
+        onHearing={(hearing) => setState((prev) => ({ ...prev, hearing: { ...defaultHearing(), ...hearing } }))}
         onError={report}
       />
     </div>,

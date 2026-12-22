@@ -22,6 +22,7 @@ from ai_assistant.hearing import (
     HearingEngine,
     _read_until_silence,
     classify_phrase,
+    start_stderr_drain,
     threshold_for,
     worker_error_text,
 )
@@ -170,6 +171,10 @@ def test_hearing_settings_survive_a_normal_save_and_do_not_download(tmp_path) ->
     assert saved["sensitivity"] == 1
     assert saved["wake_model"] == "hey_jarvis"
     assert saved["stt_model"] == "tiny.en"
+    assert [item["id"] for item in saved["wake_models"]] == ["hey_jarvis", "alexa", "hey_mycroft", "hey_rhasspy"]
+    chosen = engine.update({"wake_model": "alexa"})
+    assert chosen["wake_model"] == "alexa"
+    assert engine.store.load_config()["hearing"]["wake_model"] == "alexa"
     assert saved["battery_saver"] is True
     assert engine._thread is None
     assert fetched == []
@@ -417,6 +422,8 @@ def test_wake_process_env_drops_decky_library_path(tmp_path, monkeypatch) -> Non
     assert 'inference_framework="onnx"' in worker
     assert 'warnings.filterwarnings("ignore", message=".*CUDAExecutionProvider.*", category=UserWarning)' in worker
     assert '["CPUExecutionProvider"]' in worker
+    assert 'kwargs["providers"] = cpu' in worker
+    assert 'kwargs.setdefault("providers"' not in worker
 
 
 def test_loader_log_line_is_not_a_wake(tmp_path) -> None:
@@ -525,6 +532,9 @@ def test_frontend_listening_controls_and_no_bundled_models() -> None:
     assert "Input level" in settings
     assert 'label="Microphone"' in settings
     assert "System default" in settings
+    assert 'label="Wake word"' in settings
+    assert "defaultHearing().wake_models" in settings
+    assert "Pick the phrase Deckling listens for." in settings
     root = Path(".")
     skipped = {"node_modules", ".git", "dist", "out", ".venv"}
     bundled = []
@@ -636,6 +646,189 @@ def test_wake_test_surfaces_the_crash_hidden_behind_the_cuda_warning(tmp_path) -
     assert all("CUDAExecutionProvider" not in message for message in messages)
     assert all("UserWarning" not in message for message in messages)
     assert all("warni" not in message for message in messages)
+
+
+def test_service_saves_the_selected_wake_word(tmp_path) -> None:
+    service = AssistantService(str(tmp_path / "settings"), str(tmp_path / "runtime"))
+    service.hearing.autostart = False
+    listed = service.state()["hearing"]
+    assert [item["id"] for item in listed["wake_models"]] == ["hey_jarvis", "alexa", "hey_mycroft", "hey_rhasspy"]
+    saved = service.save_hearing({"wake_model": "hey_mycroft", "wake_enabled": True})
+    assert saved["ok"] is True
+    assert saved["hearing"]["wake_model"] == "hey_mycroft"
+    assert saved["hearing"]["wake_enabled"] is True
+    assert service.state()["hearing"]["wake_model"] == "hey_mycroft"
+    refused = service.save_hearing({"wake_model": "hey_deckling"})
+    assert refused["hearing"]["wake_model"] == "hey_jarvis"
+
+
+def test_listen_once_keeps_reading_until_the_wake_word(tmp_path) -> None:
+    class Proc:
+        def __init__(self, stdout: bytes = b"") -> None:
+            self.stdout = io.BytesIO(stdout)
+            self.stderr = io.BytesIO(b"")
+            self.returncode = 0
+
+        def poll(self) -> int:
+            return self.returncode
+
+        def kill(self) -> None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            return self.returncode
+
+    lines = b'{"wake": false, "score": 0.1}\nnot-json\n{"wake": true, "score": 0.91}\n'
+    procs = [Proc(), Proc(lines)]
+
+    engine = _engine(tmp_path, popen=lambda *args, **kwargs: procs.pop(0), which=_which("parec"))
+    engine.update({"wake_enabled": True})
+    assert engine._listen_once() is True
+
+
+def test_listen_once_survives_a_stderr_flood(tmp_path) -> None:
+    flood = b"CUDAExecutionProvider " + (b"E" * 120000) + b"\n"
+
+    class Proc:
+        def __init__(self, stdout=None, stderr: bytes = b"") -> None:
+            self.stdout = stdout if stdout is not None else io.BytesIO(b"")
+            self.stderr = io.BytesIO(stderr)
+            self.returncode = 0
+
+        def poll(self) -> int:
+            return self.returncode
+
+        def kill(self) -> None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            return self.returncode
+
+    procs = [Proc(), Proc(stdout=io.BytesIO(b'{"wake": true, "score": 0.88}\n'), stderr=flood)]
+    engine = _engine(tmp_path, popen=lambda *args, **kwargs: procs.pop(0), which=_which("parec"))
+    engine.update({"wake_enabled": True})
+    assert engine._listen_once() is True
+
+
+def test_wake_worker_overrides_cuda_provider_requests() -> None:
+    preamble = WAKE_WORKER.split("def main", 1)[0]
+    script = (
+        preamble
+        + "\n"
+        + "class FakeSession:\n"
+        + "    def __init__(self, *args, **kwargs):\n"
+        + "        self.providers = kwargs.get('providers')\n"
+        + "import types, sys\n"
+        + "fake = types.ModuleType('onnxruntime')\n"
+        + "fake.InferenceSession = FakeSession\n"
+        + "sys.modules['onnxruntime'] = fake\n"
+        + "_prefer_cpu_provider()\n"
+        + "session = fake.InferenceSession('model.onnx', providers=['CUDAExecutionProvider', 'CPUExecutionProvider'])\n"
+        + "assert session.providers == ['CPUExecutionProvider'], session.providers\n"
+        + "print('cpu-only')\n"
+    )
+    completed = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "cpu-only"
+
+
+def test_changing_the_wake_word_restarts_listening(tmp_path) -> None:
+    started: list[str] = []
+
+    class Proc:
+        def __init__(self) -> None:
+            self.stdout = io.BytesIO(b"")
+            self.stderr = io.BytesIO(b"")
+            self.returncode = 0
+
+        def poll(self) -> int:
+            return 0
+
+        def kill(self) -> None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    def popen(argv, **kwargs):
+        started.append(str(argv[0]))
+        return Proc()
+
+    engine = _engine(tmp_path, popen=popen, which=_which("parec"), python=sys.executable)
+    engine.autostart = True
+    engine.install = lambda: engine.public()  # type: ignore[method-assign]
+    engine.update({"wake_enabled": True, "wake_model": "hey_jarvis"})
+    thread = engine._thread
+    assert thread is not None
+    engine.update({"wake_model": "alexa"})
+    assert engine.public()["wake_model"] == "alexa"
+    assert engine._thread is not None
+    assert engine._thread is not thread
+    engine.stop()
+
+
+def test_stderr_drain_collects_a_pipe_without_blocking() -> None:
+    from ai_assistant.hearing import read_proc_stderr
+
+    proc = _Proc(stderr=b"hello stderr\n")
+    start_stderr_drain(proc)
+    assert "hello stderr" in read_proc_stderr(proc)
+
+
+def test_listen_once_does_not_deadlock_when_worker_stderr_is_a_full_pipe(tmp_path) -> None:
+    script = (
+        "import sys, time\n"
+        "sys.stderr.write('E' * 120000)\n"
+        "sys.stderr.flush()\n"
+        "sys.stdout.write('{\"wake\": true, \"score\": 0.99}\\n')\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(2)\n"
+    )
+
+    class Mic:
+        def __init__(self) -> None:
+            read_fd, write_fd = os.pipe()
+            self.stdout = os.fdopen(read_fd, "rb", buffering=0)
+            self._write_fd = write_fd
+            self.stderr = io.BytesIO(b"")
+            self.returncode = 0
+
+        def poll(self) -> int:
+            return self.returncode
+
+        def kill(self) -> None:
+            self.returncode = 0
+            try:
+                os.close(self._write_fd)
+            except OSError:
+                pass
+
+        def wait(self, timeout: float | None = None) -> int:
+            return self.returncode
+
+    def popen(argv, **kwargs):
+        if argv and "parec" in str(argv[0]):
+            return Mic()
+        return subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdin=kwargs.get("stdin"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+    engine = _engine(tmp_path, popen=popen, which=_which("parec"), python=sys.executable)
+    engine.update({"wake_enabled": True})
+    finished = threading.Event()
+    result: dict[str, bool] = {}
+
+    def run() -> None:
+        result["woke"] = engine._listen_once()
+        finished.set()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    assert finished.wait(4), "wake listen deadlocked on a full worker stderr pipe"
+    assert result["woke"] is True
 
 
 def test_wake_test_does_not_surface_a_cuda_warning_when_the_worker_exits_cleanly(tmp_path) -> None:

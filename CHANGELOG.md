@@ -6,6 +6,11 @@ Move items from **Unreleased** into a version section before tagging. The releas
 
 ## [Unreleased]
 
+### Fixed
+
+- Voice settings always show a Wake word dropdown with hey jarvis, alexa, hey mycroft, and hey rhasspy. The Steam-style Settings overhaul left that picker behind the on/off switch and replaced the old phrase rows with a dropdown that disappeared when the model list was missing. Choosing a phrase now saves it, and listening restarts with the new model, microphone, or sensitivity.
+- Wake word detection no longer stalls after the worker stderr pipe fills. rc.22 started capturing that pipe so a real crash could be shown, but the listen loop only read stdout. onnxruntime or microphone noise on stderr could block the worker, so saying the wake word did nothing while Look at my screen still worked. The worker also forces `CPUExecutionProvider` even when openWakeWord asks for CUDA first.
+
 ### Changed
 
 - The Quick Access panel is a short Steam-style chat: the conversation, Ask, Look at my screen, Push to talk, Stop while a reply is in flight, New chat, Chats, and Settings. Provider and model pickers, game-control toggles, wake-word stop, suggested prompts, and idle status banners live on the full-screen Settings page. The red Stop AI Control banner still appears while the AI is holding the pad.
