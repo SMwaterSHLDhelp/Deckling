@@ -23,6 +23,7 @@ from ai_assistant.hearing import (
     _read_until_silence,
     classify_phrase,
     threshold_for,
+    worker_error_text,
 )
 from ai_assistant.interpreter import system_python
 from ai_assistant.service import AssistantService
@@ -414,6 +415,8 @@ def test_wake_process_env_drops_decky_library_path(tmp_path, monkeypatch) -> Non
     assert "os.nice(15)" in worker
     assert "wakeword_model_paths" in worker
     assert 'inference_framework="onnx"' in worker
+    assert 'warnings.filterwarnings("ignore", message=".*CUDAExecutionProvider.*", category=UserWarning)' in worker
+    assert '["CPUExecutionProvider"]' in worker
 
 
 def test_loader_log_line_is_not_a_wake(tmp_path) -> None:
@@ -531,3 +534,125 @@ def test_frontend_listening_controls_and_no_bundled_models() -> None:
             if name.endswith(".onnx") or name.startswith("ggml-") and name.endswith(".bin"):
                 bundled.append(os.path.join(dirpath, name))
     assert bundled == []
+
+
+CUDA_WARNING = (
+    "/home/deck/homebrew/data/Deckling/hearing/py/onnxruntime/capi/"
+    "onnxruntime_inference_collection.py:197: UserWarning: Specified provider "
+    "'CUDAExecutionProvider' is not in available provider names. Available providers: "
+    "'AzureExecutionProvider, CPUExecutionProvider'\n"
+    "  warnings.warn(\n"
+)
+
+
+def test_wake_worker_suppresses_cuda_provider_userwarning() -> None:
+    assert 'warnings.filterwarnings("ignore", message=".*CUDAExecutionProvider.*", category=UserWarning)' in WAKE_WORKER
+    assert '["CPUExecutionProvider"]' in WAKE_WORKER
+    preamble = WAKE_WORKER.split("def main", 1)[0]
+    script = (
+        preamble
+        + "\nimport warnings\n"
+        + "warnings.warn("
+        + "\"Specified provider 'CUDAExecutionProvider' is not in available provider names. "
+        + "Available providers: 'AzureExecutionProvider, CPUExecutionProvider'\", "
+        + "UserWarning)\n"
+        + "print('worker-ok')\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0
+    assert completed.stdout.strip() == "worker-ok"
+    assert "CUDAExecutionProvider" not in completed.stderr
+    assert "UserWarning" not in completed.stderr
+
+
+def test_worker_error_text_skips_cuda_warning_and_keeps_the_crash_tail() -> None:
+    stderr = (
+        CUDA_WARNING
+        + "Traceback (most recent call last):\n"
+        + '  File "wake_worker.py", line 112, in main\n'
+        + "    model = Model(wakeword_models=[path], inference_framework=\"onnx\")\n"
+        + "RuntimeError: wake model is unreadable\n"
+    )
+    clipped = stderr[:300]
+    assert "warni" in clipped
+    assert "wake model is unreadable" not in clipped
+    detail = worker_error_text(stderr, returncode=1)
+    assert detail == "RuntimeError: wake model is unreadable"
+    assert "CUDAExecutionProvider" not in detail
+    assert "UserWarning" not in detail
+    assert worker_error_text(CUDA_WARNING, returncode=0) == ""
+    assert worker_error_text(CUDA_WARNING, returncode=1) == "wake worker exited 1"
+
+
+def _write_wake_model(engine: HearingEngine) -> None:
+    path = Path(engine._model_path(engine.public()["wake_model"]))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"model")
+
+
+class _Proc:
+    def __init__(self, stdout: bytes = b"", stderr: bytes = b"", returncode: int = 0) -> None:
+        self.stdout = io.BytesIO(stdout)
+        self.stderr = io.BytesIO(stderr)
+        self.returncode = returncode
+
+    def poll(self) -> int:
+        return self.returncode
+
+    def kill(self) -> None:
+        return None
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.returncode
+
+
+def test_wake_test_surfaces_the_crash_hidden_behind_the_cuda_warning(tmp_path) -> None:
+    notes: list[dict] = []
+    crash = (
+        CUDA_WARNING
+        + "Traceback (most recent call last):\n"
+        + '  File "wake_worker.py", line 112, in main\n'
+        + "RuntimeError: wake model is unreadable\n"
+    )
+    procs = [
+        _Proc(stdout=b"", stderr=b"", returncode=0),
+        _Proc(stdout=b"", stderr=crash.encode(), returncode=1),
+    ]
+
+    def popen(argv, **kwargs):
+        return procs.pop(0)
+
+    engine = _engine(tmp_path, popen=popen, which=_which("parec"), notify=notes.append, python=sys.executable)
+    _write_wake_model(engine)
+    engine._wake_test()
+    messages = [str(item.get("message") or "") for item in notes if item.get("phase") == "error"]
+    assert messages
+    assert any("wake model is unreadable" in message for message in messages)
+    assert all("CUDAExecutionProvider" not in message for message in messages)
+    assert all("UserWarning" not in message for message in messages)
+    assert all("warni" not in message for message in messages)
+
+
+def test_wake_test_does_not_surface_a_cuda_warning_when_the_worker_exits_cleanly(tmp_path) -> None:
+    notes: list[dict] = []
+    procs = [
+        _Proc(stdout=b"", stderr=b"", returncode=0),
+        _Proc(stdout=b"", stderr=CUDA_WARNING.encode(), returncode=0),
+    ]
+
+    def popen(argv, **kwargs):
+        return procs.pop(0)
+
+    engine = _engine(tmp_path, popen=popen, which=_which("parec"), notify=notes.append, python=sys.executable)
+    _write_wake_model(engine)
+    engine._wake_test()
+    errors = [item for item in notes if item.get("phase") == "error"]
+    assert errors == []
+    joined = " ".join(str(item.get("message") or "") for item in notes)
+    assert "CUDAExecutionProvider" not in joined
+    assert "UserWarning" not in joined

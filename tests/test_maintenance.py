@@ -22,6 +22,21 @@ drift = _load("decky_drift_issue", ROOT / "scripts" / "decky_drift_issue.py")
 decky_cli = _load("install_latest_decky_cli", ROOT / "scripts" / "install_latest_decky_cli.py")
 
 
+def test_backend_version_matches_the_latest_changelog_release() -> None:
+    main = (ROOT / "main.py").read_text(encoding="utf-8")
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    version_line = next(line for line in main.splitlines() if line.startswith("VERSION = "))
+    version = version_line.split("=", 1)[1].strip().strip('"')
+    headings = [
+        line.split("[", 1)[1].split("]", 1)[0]
+        for line in changelog.splitlines()
+        if line.startswith("## [") and "Unreleased" not in line
+    ]
+    assert headings, "CHANGELOG.md has no version sections"
+    assert version == headings[0]
+    assert f'VERSION = "{version}"' in main
+
+
 def test_release_notes_use_the_changelog_section() -> None:
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     notes = release_notes.notes_for(changelog, "v0.1.0-rc.3", "ignored")

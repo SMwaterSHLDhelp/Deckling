@@ -6,6 +6,14 @@ Move items from **Unreleased** into a version section before tagging. The releas
 
 ## [Unreleased]
 
+## [0.1.0-rc.22] - 2026-12-21
+
+### Fixed
+
+- Wake word and Test wake word no longer treat onnxruntime's CUDA `UserWarning` as a crash. On Steam Deck and ROG Ally X, openWakeWord asked for `CUDAExecutionProvider`, onnxruntime printed that the provider was missing, and the worker read only the first 300 stderr bytes. That clipped the warning mid-word (`warni`) and showed it in the red Problem banner, hiding any real error after it. The wake worker now ignores that warning and asks onnxruntime for `CPUExecutionProvider`. When a worker actually exits, Deckling reads up to 8192 bytes of stderr, drops the warning lines, and shows the exception tail.
+- Settings shows the real plugin version. `main.py` still reported `0.1.0-rc.19`, so the header said `Backend: connected v0.1.0-rc.19` on later builds.
+- The full-screen Settings page leaves room under Steam's top status bar. The green `Backend: connected` line was slightly clipped on ROG Ally X.
+
 ## [0.1.0-rc.21] - 2026-12-21
 
 ### Added

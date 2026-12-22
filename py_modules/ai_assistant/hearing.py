@@ -67,11 +67,29 @@ import json
 import os
 import shutil
 import sys
+import warnings
 
 os.nice(15)
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+# AMD handhelds have no CUDA. onnxruntime still warns when a model asks for it.
+warnings.filterwarnings("ignore", message=".*CUDAExecutionProvider.*", category=UserWarning)
+warnings.filterwarnings("ignore", message=".*not in available provider names.*", category=UserWarning)
+
+def _prefer_cpu_provider() -> None:
+    try:
+        import onnxruntime as ort
+    except Exception:
+        return
+    original = ort.InferenceSession
+
+    def session(*args, **kwargs):
+        kwargs.setdefault("providers", ["CPUExecutionProvider"])
+        return original(*args, **kwargs)
+
+    ort.InferenceSession = session
 
 def main() -> None:
+    _prefer_cpu_provider()
     import numpy as np
     import openwakeword
     from openwakeword.model import Model
@@ -87,10 +105,13 @@ def main() -> None:
                     shutil.copy2(os.path.join(source, name), target)
     path = os.environ["DECKLING_WAKE_MODEL"]
     params = inspect.signature(Model.__init__).parameters
+    model_kwargs = {}
+    if "providers" in params:
+        model_kwargs["providers"] = ["CPUExecutionProvider"]
     if "wakeword_models" in params:
-        model = Model(wakeword_models=[path], inference_framework="onnx")
+        model = Model(wakeword_models=[path], inference_framework="onnx", **model_kwargs)
     else:
-        model = Model(wakeword_model_paths=[path])
+        model = Model(wakeword_model_paths=[path], **model_kwargs)
     threshold = float(os.environ.get("DECKLING_WAKE_THRESHOLD") or "0.5")
     frame = 1280 * 2
     while True:
@@ -147,11 +168,105 @@ if __name__ == "__main__":
 """
 
 
+STDERR_READ_LIMIT = 8192
+ERROR_TEXT_LIMIT = 300
+
+
 def _failure_text(exc: BaseException) -> str:
     text = " ".join(str(exc).split())
     if len(text) > 240:
         text = text[:240].rstrip() + "..."
     return f"{type(exc).__name__}: {text}"[:300]
+
+
+def read_proc_stderr(proc: Any, limit: int = STDERR_READ_LIMIT) -> str:
+    """Read a bounded stderr dump from a worker or capture process."""
+    stream = getattr(proc, "stderr", None)
+    if stream is None:
+        return ""
+    try:
+        raw = stream.read(limit)
+    except Exception:
+        return ""
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    return bytes(raw).decode("utf-8", "replace")
+
+
+def proc_returncode(proc: Any) -> int | None:
+    poll = getattr(proc, "poll", None)
+    if callable(poll):
+        try:
+            code = poll()
+        except Exception:
+            code = None
+        if code is not None:
+            try:
+                return int(code)
+            except (TypeError, ValueError):
+                return None
+    code = getattr(proc, "returncode", None)
+    if code is None:
+        return None
+    try:
+        return int(code)
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_harmless_warning_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if "UserWarning:" in stripped:
+        return True
+    if "CUDAExecutionProvider" in stripped and "not in available provider" in stripped:
+        return True
+    if stripped in {"warnings.warn(", "warnings.warn()"}:
+        return True
+    return False
+
+
+def worker_error_text(stderr: str, *, returncode: int | None = None, fallback: str = "") -> str:
+    """Return the meaningful worker error, ignoring onnxruntime UserWarning noise.
+
+    onnxruntime prints a CUDAExecutionProvider UserWarning on AMD handhelds.
+    That warning is not a crash. A 300-byte read from the start of stderr used
+    to clip the warning mid-word and hide any real traceback after it.
+    """
+    lines = (stderr or "").replace("\r\n", "\n").split("\n")
+    kept: list[str] = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if _is_harmless_warning_line(line):
+            index += 1
+            while index < len(lines):
+                follow = lines[index]
+                if follow.startswith((" ", "\t")) and follow.strip() and not follow.strip().startswith("Traceback"):
+                    index += 1
+                    continue
+                break
+            continue
+        kept.append(line)
+        index += 1
+    text = "\n".join(kept).strip()
+    if not text:
+        if returncode not in {None, 0}:
+            return (fallback or f"wake worker exited {returncode}")[:ERROR_TEXT_LIMIT]
+        return ""
+    useful = [item.strip() for item in text.splitlines() if item.strip()]
+    chosen = useful[-1] if useful else text
+    for item in reversed(useful):
+        if item.startswith("File ") or item.startswith("Traceback") or item == "^":
+            continue
+        chosen = item
+        break
+    if len(chosen) > ERROR_TEXT_LIMIT:
+        chosen = chosen[-ERROR_TEXT_LIMIT:]
+    return chosen
 
 
 def capture_utterance(settings_dir: str, runtime_dir: str, python: str) -> dict[str, Any]:
@@ -534,7 +649,14 @@ class HearingEngine:
         self._surface(_failure_text(exc))
 
     def _surface(self, message: str) -> None:
-        text = message[:300]
+        raw = str(message or "").strip()
+        if not raw:
+            return
+        text = worker_error_text(raw)
+        if not text:
+            return
+        if len(text) > ERROR_TEXT_LIMIT:
+            text = text[-ERROR_TEXT_LIMIT:]
         if text == self._last_failure:
             self._phase = "error"
             return
@@ -629,8 +751,11 @@ class HearingEngine:
         payload = _last_json(out or b"")
         if payload:
             return payload
-        detail = (err or b"").decode("utf-8", "replace").strip()[-300:]
-        code = getattr(proc, "returncode", 1)
+        raw = err.decode("utf-8", "replace") if isinstance(err, (bytes, bytearray)) else str(err or "")
+        code = proc_returncode(proc)
+        if code is None:
+            code = getattr(proc, "returncode", 1)
+        detail = worker_error_text(raw[-STDERR_READ_LIMIT:], returncode=code, fallback=f"voice worker exited {code}")
         return {"ok": False, "error": detail or f"voice worker exited {code}"}
 
     def _finish_pcm(self, pcm: bytes) -> None:
@@ -668,7 +793,7 @@ class HearingEngine:
             self._argv(worker),
             stdin=mic.stdout,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             env=env,
             start_new_session=True,
         )
@@ -678,6 +803,9 @@ class HearingEngine:
             assert brain.stdout is not None
             line = brain.stdout.readline()
             if not line or self._stop.is_set():
+                if not line and not self._stop.is_set():
+                    self._note_mic_error(mic)
+                    self._note_worker_error(brain)
                 return False
             try:
                 payload = json.loads(line.decode("utf-8", "replace"))
@@ -722,15 +850,13 @@ class HearingEngine:
         finally:
             _kill(proc)
         if not chunk:
-            err = b""
-            if proc.stderr is not None:
-                try:
-                    err = proc.stderr.read(300)
-                except Exception:
-                    err = b""
-            detail = err.decode("utf-8", "replace").strip()
+            detail = worker_error_text(
+                read_proc_stderr(proc),
+                returncode=proc_returncode(proc),
+                fallback="microphone capture failed",
+            )
             if detail:
-                return {"ok": False, "error": detail[:300], "level": 0, "source": source}
+                return {"ok": False, "error": detail, "level": 0, "source": source}
         peak = rms(chunk) / 32767 if chunk else 0.0
         return {"ok": True, "level": round(min(1.0, peak), 3), "source": source}
 
@@ -789,16 +915,15 @@ class HearingEngine:
             while not self._test_stop.is_set() and time.monotonic() < deadline:
                 line = brain.stdout.readline()
                 if not line:
+                    # Stopping the test kills the worker. That empty read is not a crash.
+                    if self._test_stop.is_set():
+                        break
+                    # The worker also exits when capture stdin closes. A CUDA
+                    # UserWarning on stderr is leftover startup noise, not the
+                    # reason the test stopped. Surface a real traceback, or the
+                    # microphone error, instead of the first 300 warning bytes.
                     self._note_mic_error(mic)
-                    err = b""
-                    if brain.stderr is not None:
-                        try:
-                            err = brain.stderr.read(300)
-                        except Exception:
-                            err = b""
-                    detail = err.decode("utf-8", "replace").strip()
-                    if detail:
-                        self._surface(detail)
+                    self._note_worker_error(brain)
                     break
                 try:
                     payload = json.loads(line.decode("utf-8", "replace"))
@@ -822,16 +947,20 @@ class HearingEngine:
             self._set_phase(phase, "")
 
     def _note_mic_error(self, proc: Any) -> None:
-        code = getattr(proc, "returncode", None)
+        code = proc_returncode(proc)
         if code in {None, 0}:
             return
-        err = b""
-        if getattr(proc, "stderr", None) is not None:
-            try:
-                err = proc.stderr.read(300)
-            except Exception:
-                err = b""
-        detail = err.decode("utf-8", "replace").strip()
+        detail = worker_error_text(
+            read_proc_stderr(proc),
+            returncode=code,
+            fallback=f"microphone capture exited {code}",
+        )
+        if detail:
+            self._surface(detail)
+
+    def _note_worker_error(self, proc: Any) -> None:
+        code = proc_returncode(proc)
+        detail = worker_error_text(read_proc_stderr(proc), returncode=code)
         if detail:
             self._surface(detail)
 

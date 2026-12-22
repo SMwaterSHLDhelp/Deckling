@@ -361,7 +361,7 @@ export function SettingsPage({ layout = "stack" }: { layout?: "stack" | "tabs" }
   };
 
   const shell = (nodes: ReactNode) => (
-    <div style={{ padding: "8px 16px 24px", width: "100%", boxSizing: "border-box" }}>{nodes}</div>
+    <div style={{ padding: "28px 16px 24px", width: "100%", boxSizing: "border-box" }}>{nodes}</div>
   );
 
   const status = (
@@ -727,7 +727,7 @@ export function SettingsPage({ layout = "stack" }: { layout?: "stack" | "tabs" }
   }
 
   return (
-    <div style={{ padding: "8px 16px 24px", width: "100%", boxSizing: "border-box" }}>
+    <div style={{ padding: "28px 16px 24px", width: "100%", boxSizing: "border-box" }}>
       {providersPage}
       {voicePage}
       {spokenPage}
