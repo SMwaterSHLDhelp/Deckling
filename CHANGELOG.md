@@ -6,6 +6,8 @@ Move items from **Unreleased** into a version section before tagging. The releas
 
 ## [Unreleased]
 
+## [0.1.0-rc.21] - 2026-12-21
+
 ### Added
 
 - The Quick Access panel is a short Steam-style chat: current game and chat name, provider and model dropdowns, the conversation, Ask, Look at my screen, Voice, New chat, Chats, and Settings. Detailed options stay on the full-screen settings tabs.
