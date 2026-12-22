@@ -518,7 +518,7 @@ def test_frontend_listening_controls_and_no_bundled_models() -> None:
     assert "Push to talk" in hearing
     assert "face_y" in screen
     assert "Push to talk" in panel
-    assert "Stop listening" in panel
+    assert "Stop listening" not in panel
     assert "Wake word sensitivity" in settings
     assert "hey deckling" in settings
     assert "Test wake word" in settings

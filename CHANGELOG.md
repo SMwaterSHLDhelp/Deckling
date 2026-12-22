@@ -8,6 +8,7 @@ Move items from **Unreleased** into a version section before tagging. The releas
 
 ### Changed
 
+- The Quick Access panel is a short Steam-style chat: the conversation, Ask, Look at my screen, Push to talk, Stop while a reply is in flight, New chat, Chats, and Settings. Provider and model pickers, game-control toggles, wake-word stop, suggested prompts, and idle status banners live on the full-screen Settings page. The red Stop AI Control banner still appears while the AI is holding the pad.
 - Web lookup now reads wiki, guide, and article pages as structured Markdown. It keeps the main content, infoboxes, headings, lists, data tables, and code blocks, drops navigation and other chrome, and uses the question to keep the relevant sections when a long page is over the excerpt budget.
 
 ## [0.1.0-rc.22] - 2026-12-21

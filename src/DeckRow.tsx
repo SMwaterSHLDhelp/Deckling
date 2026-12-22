@@ -50,7 +50,7 @@ export function DeckRow({
           border: "none",
           borderRadius: 0,
           boxShadow: "none",
-          padding: "8px 0",
+          padding: "10px 0",
           font: "inherit",
           appearance: "none",
           WebkitAppearance: "none",

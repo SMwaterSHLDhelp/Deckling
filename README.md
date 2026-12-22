@@ -14,7 +14,7 @@ These are headless renders at 1280×800 with the Decky controls mocked. A captur
 | --- | --- |
 | ![Quick Access chat](docs/screenshots/after-chat.png) | ![Provider settings](docs/screenshots/after-settings.png) |
 
-The Quick Access panel shows the current game and chat, provider and model dropdowns, the conversation, Ask, Look at my screen, Voice, New chat, Chats, and Settings. Settings is a full-screen page with Providers, Voice, Spoken replies, Screen help, Game control, Privacy and Web, Chats, and Advanced. Text entry stays in a dialog. The top of settings says whether the backend is connected. A startup failure shows the traceback there under Details. Advanced, Diagnostics can copy the recent log or save it as `~/Deckling-diagnostics.txt`. The same traceback is written to `~/homebrew/logs/Deckling/boot-error.txt`.
+The Quick Access panel shows the current game, the conversation, Ask, Look at my screen, Push to talk, New chat, Chats, and Settings. Provider and model pickers, voice, game control, and the other options stay on the full-screen Settings page. Settings is a full-screen page with Providers, Voice, Spoken replies, Screen help, Game control, Privacy and Web, Chats, and Advanced. Text entry stays in a dialog. The top of settings says whether the backend is connected. A startup failure shows the traceback there under Details. Advanced, Diagnostics can copy the recent log or save it as `~/Deckling-diagnostics.txt`. The same traceback is written to `~/homebrew/logs/Deckling/boot-error.txt`.
 
 ## Install
 
@@ -101,7 +101,7 @@ That writes `out/Deckling.zip` (the Decky CLI uses the name from `plugin.json`).
 
 ## Provider setup
 
-Add a provider from the Quick Access panel's **Provider settings** button. Name, URL, and key open in their own dialog so the on-screen keyboard stays on the field you are typing. Save needs a name and a type, plus a key or a URL. The model can stay blank; Save then loads that server's models into the dialog. **Test connection** calls the provider's model-list endpoint and does not send a chat prompt. Pick a default provider and model on that page. The chat panel can override the model for the current session.
+Add a provider from **Settings**. Name, URL, and key open in their own dialog so the on-screen keyboard stays on the field you are typing. Save needs a name and a type, plus a key or a URL. The model can stay blank; Save then loads that server's models into the dialog. **Test connection** calls the provider's model-list endpoint and does not send a chat prompt. Pick a default provider and model on that page.
 
 API keys and OAuth tokens are stored in Decky's plugin settings directory (`credentials.json`, mode `0600`). The file is not world-readable, and secrets are redacted before anything is written to the plugin log. Leave a key field blank while editing to keep the saved value.
 
@@ -220,7 +220,7 @@ Same protocol as llama.cpp and OpenRouter: a base URL ending in `/v1`, optional 
 
 Open **Deckling** in the Quick Access Menu.
 
-- Pick a provider, then pick a model from the dropdown the server fills (Ollama `/api/tags`, OpenAI-compatible `/v1/models`, and the same list for xAI, Gemini, and the other backends). Saving a provider, or changing its URL or key and saving again, loads that list. **Refresh models** loads it again. You do not type a model id.
+- Pick a provider and model in Settings. Saving a provider, or changing its URL or key and saving again, loads that server's list (Ollama `/api/tags`, OpenAI-compatible `/v1/models`, and the same list for xAI, Gemini, and the other backends). **Refresh models** loads it again. You do not type a model id.
 - The text field is a Steam `TextField`, so it opens the on-screen keyboard. Send is a button, so you do not need a physical keyboard.
 - Replies stream in as the backend emits Decky events.
 - **Ask about the current game** reads the running game's name from Steam (`Router.MainRunningApp`) and includes it in that message. The button stays disabled when nothing is running. An empty message with that button asks for a short spoiler-free tip.
@@ -233,7 +233,7 @@ Open **Deckling** in the Quick Access Menu.
 
 Each request also includes the system prompt from settings, if you set one. The model sees the latest 40 messages.
 
-While a game is running, a **Now playing** card sits at the top of the chat: capsule art when the store has it, the game name, the rich presence line, and achievements as x/y. Suggested prompts under the chat follow that game, for example where to go next or how to unlock the next achievement. **Ask about the current game** still puts the Steam name in that one message, because you pressed the button.
+While a game is running, the Quick Access panel shows that game's name above the chat. Game context still includes the rich presence line and achievements when sharing is on. **Ask about the current game** still puts the Steam name in that one message, because you pressed the button.
 
 The same snapshot is turned into a compact **Game context** block on the system prompt for each turn, and on a screen-help turn, when sharing is on. Only fields that were actually read are included. The block refreshes when the game, the ROM command line, the rich presence line, or the achievement count changes. Store details are cached per app id under the plugin data directory (`game-cache/`, mode `0600`) for seven days.
 
@@ -270,7 +270,7 @@ The first time you enable the wake word, or hold push to talk, the plugin downlo
 - The wake word runs in its own process at a lower priority, using openWakeWord 0.4 on ONNX. Later openWakeWord releases need `tflite-runtime`, which has no wheel for SteamOS's current Python, so those releases are not installed. Feature models download with the wake-word file.
 - Speech recognition tries faster-whisper on CPU at int8, with `tiny.en` or `base.en`. If that wheel cannot be installed on SteamOS, the plugin installs a whisper.cpp build instead and says so in settings. Push to talk still works when the wake word itself cannot be installed.
 - Recording uses the Deck user's PipeWire or PulseAudio session (`parec`, `pw-record`, or `pw-cat`), including when Deckling's backend is root. Each line ends after a short silence. The speech process exits after that line, so the model is not kept in memory.
-- Listening pauses while the Deck is asleep. **Pause while a game is running** does the same during a game. The Quick Access row shows whether the mic is listening, hearing you, transcribing, paused, or off.
+- Listening pauses while the Deck is asleep. **Pause while a game is running** does the same during a game. The Quick Access **Push to talk** row shows whether the mic is listening, hearing you, transcribing, or paused. Turn the wake word off in Settings, or say "stop listening".
 
 After the chime, the transcript is sent to the provider you selected. While the assistant is waiting for a go-ahead, you can say "go ahead", "yes", or "do it" to confirm, and "cancel" or "stop" to cancel. "New chat" and "stop listening" work by voice. Phrases such as "what am I looking at" still use screen help.
 
@@ -299,7 +299,7 @@ The answer uses a short Jarvis-style prompt: a few spoken sentences, friendly, a
 
 ## AI game control
 
-This is off until you turn it on. Open Settings, then **Game control**, and read the note: enabling it lets Deckling press buttons on a virtual controller so the AI can play the running game. After it is on, the Quick Access panel can turn it off again, and **Stop AI Control** appears whenever the AI is holding the pad or running a play loop.
+This is off until you turn it on. Open Settings, then **Game control**, and read the note: enabling it lets Deckling press buttons on a virtual controller so the AI can play the running game. Turn it off again on that same page. **Stop AI Control** appears in the Quick Access panel whenever the AI is holding the pad or running a play loop.
 
 The backend creates a virtual Xbox-style pad through Linux `uinput`. Buttons, D-pad, sticks, triggers, timed presses, holds, and short sequences are supported. Keyboard and mouse stay off unless you turn that option on. If `/dev/uinput` is missing or not writable, Game control shows that error and no device is created.
 
@@ -308,7 +308,7 @@ When game control is on and the model can call tools, it gets a `game_input` act
 ## Privacy
 
 - Chat text is sent only to the provider URL you configured. This plugin has no separate telemetry server.
-- **Share game context with AI** is on by default. While it is on, the Game context block goes to that same provider with each message. **Include achievements** and **Include playtime** drop those fields from the prompt. The Now playing card on this Deck can still show them. Turning sharing off removes the block. Store cache files stay on the Deck.
+- **Share game context with AI** is on by default. While it is on, the Game context block goes to that same provider with each message. **Include achievements** and **Include playtime** drop those fields from the prompt. Turning sharing off removes the block. Store cache files stay on the Deck.
 - A screen-help screenshot is sent only to that same provider, only when you ask about the screen, and only if screen capture is enabled. It is not written into `sessions.json`. It stays on disk only if you press **Save screenshot**.
 - The microphone stays on this Deck. Wake-word scores and transcripts are computed locally. Audio is discarded after each line unless **Debug audio** is on. Those recordings are mode `0600` under the plugin data directory.
 - API keys, OAuth client secrets, access tokens, and refresh tokens live in `credentials.json` under Decky's settings directory for this plugin. The directory is mode `0700` and the file is mode `0600`.
