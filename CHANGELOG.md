@@ -6,6 +6,10 @@ Move items from **Unreleased** into a version section before tagging. The releas
 
 ## [Unreleased]
 
+### Changed
+
+- Web lookup now reads wiki, guide, and article pages as structured Markdown. It keeps the main content, infoboxes, headings, lists, data tables, and code blocks, drops navigation and other chrome, and uses the question to keep the relevant sections when a long page is over the excerpt budget.
+
 ## [0.1.0-rc.22] - 2026-12-21
 
 ### Fixed

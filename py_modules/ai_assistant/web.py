@@ -34,7 +34,8 @@ SEARCH_TIMEOUT = 8
 PAGE_TIMEOUT = 8
 ROBOTS_TIMEOUT = 4
 MAX_PAGE_BYTES = 400_000
-MAX_TEXT = 3500
+MAX_TEXT = 5500
+CACHE_TEXT = 24_000
 MAX_RESULTS = 6
 MAX_REDIRECTS = 3
 BROWSER_UA = (
@@ -176,51 +177,586 @@ def fetch_url(
     raise ValueError("The site redirected too many times")
 
 
-class _Extractor(HTMLParser):
+_VOID = {
+    "area",
+    "base",
+    "br",
+    "col",
+    "embed",
+    "hr",
+    "img",
+    "input",
+    "link",
+    "meta",
+    "param",
+    "source",
+    "track",
+    "wbr",
+}
+_SKIP_TAGS = {
+    "script",
+    "style",
+    "noscript",
+    "template",
+    "svg",
+    "iframe",
+    "canvas",
+    "nav",
+    "header",
+    "footer",
+    "form",
+    "button",
+    "dialog",
+    "select",
+    "textarea",
+}
+_SKIP_ROLES = {"navigation", "banner", "contentinfo", "complementary", "search"}
+_BOILER_EXACT = {
+    "mw-navigation",
+    "mw-jump-link",
+    "mw-jump",
+    "mw-editsection",
+    "mw-editsection-bracket",
+    "navbox",
+    "navbox-inner",
+    "vertical-navbox",
+    "catlinks",
+    "printfooter",
+    "fandom-community-header",
+    "global-navigation",
+    "right-rail",
+    "page-footer",
+    "license-description",
+    "toc",
+    "vector-toc",
+    "sidebar",
+    "breadcrumb",
+    "breadcrumbs",
+    "cookie",
+    "cookies",
+    "cookie-banner",
+    "advert",
+    "advertisement",
+    "ads",
+    "comments",
+    "comment-section",
+    "related",
+    "related-pages",
+    "wds-community-header",
+    "wiki-page-header",
+    "page-header__languages",
+    "mw-indicators",
+    "mw-references-wrap",
+    "reference",
+    "noprint",
+    "mw-empty-elt",
+}
+_BOILER_PREFIX = (
+    "navbox",
+    "mw-editsection",
+    "cookie",
+    "advert",
+    "breadcrumb",
+    "related-",
+    "comments-",
+)
+_TITLE_TAIL = re.compile(
+    r"\s+[\|\-–—:]\s+(?:Fandom|wiki\.gg|PCGamingWiki|Steam Community|Wikipedia|Fextralife).*$",
+    re.I,
+)
+_HEADING = re.compile(r"^(#{1,3})\s+(.*)$")
+_STOP = {
+    "the",
+    "and",
+    "for",
+    "with",
+    "from",
+    "that",
+    "this",
+    "what",
+    "where",
+    "when",
+    "how",
+    "does",
+    "into",
+    "your",
+    "about",
+    "have",
+    "has",
+    "are",
+    "was",
+    "were",
+    "you",
+    "game",
+    "wiki",
+    "page",
+}
+
+
+class _Node:
+    __slots__ = ("tag", "attrs", "children", "parent")
+
+    def __init__(self, tag: str, attrs: dict[str, str] | None = None, parent: _Node | None = None) -> None:
+        self.tag = tag
+        self.attrs = attrs or {}
+        self.children: list[_Node | str] = []
+        self.parent = parent
+
+
+class _TreeParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.skip = 0
-        self.in_title = False
-        self.title: list[str] = []
-        self.parts: list[str] = []
+        self.root = _Node("document")
+        self._stack = [self.root]
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in {"script", "style", "noscript", "svg", "iframe", "canvas"}:
-            self.skip += 1
-        if tag == "title":
-            self.in_title = True
-        if tag in {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "section"}:
-            self.parts.append("\n")
+        self._open(tag, attrs, self_closing=tag in _VOID)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._open(tag, attrs, self_closing=True)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in {"script", "style", "noscript", "svg", "iframe", "canvas"} and self.skip:
-            self.skip -= 1
-        if tag == "title":
-            self.in_title = False
+        if tag in _VOID:
+            return
+        for index in range(len(self._stack) - 1, 0, -1):
+            if self._stack[index].tag == tag:
+                del self._stack[index:]
+                return
 
     def handle_data(self, data: str) -> None:
-        if self.skip:
+        if data:
+            self._stack[-1].children.append(data)
+
+    def _open(self, tag: str, attrs: list[tuple[str, str | None]], self_closing: bool) -> None:
+        self._auto_close(tag)
+        node = _Node(tag, {key: value or "" for key, value in attrs}, self._stack[-1])
+        self._stack[-1].children.append(node)
+        if not self_closing:
+            self._stack.append(node)
+
+    def _auto_close(self, tag: str) -> None:
+        current = self._stack[-1].tag
+        pairs = {
+            "p": {"p"},
+            "li": {"li"},
+            "dt": {"dt", "dd"},
+            "dd": {"dt", "dd"},
+            "tr": {"tr"},
+            "td": {"td", "th"},
+            "th": {"td", "th"},
+            "option": {"option"},
+        }
+        if current in pairs.get(tag, set()) and len(self._stack) > 1:
+            self._stack.pop()
+
+
+def _classes(node: _Node) -> set[str]:
+    return {part for part in (node.attrs.get("class") or "").lower().split() if part}
+
+
+def _ident(node: _Node) -> str:
+    return (node.attrs.get("id") or "").strip().lower()
+
+
+def _role(node: _Node) -> str:
+    return (node.attrs.get("role") or "").strip().lower()
+
+
+def _is_infobox(node: _Node) -> bool:
+    classes = _classes(node)
+    ident = _ident(node)
+    if ident in {"infobox", "portable-infobox"}:
+        return True
+    return bool(classes & {"infobox", "portable-infobox", "infobox-wrapper", "pi-item"})
+
+
+def _boiler_token(token: str) -> bool:
+    name = token.lower().strip()
+    if not name:
+        return False
+    if name in _BOILER_EXACT:
+        return True
+    return any(name.startswith(prefix) for prefix in _BOILER_PREFIX)
+
+
+def _skip_node(node: _Node) -> bool:
+    if node.tag in _SKIP_TAGS:
+        return True
+    if node.tag == "aside" and not _is_infobox(node) and "portable-infobox" not in _classes(node):
+        return True
+    if _role(node) in _SKIP_ROLES and not _is_infobox(node):
+        return True
+    if _boiler_token(_ident(node)):
+        return True
+    return any(_boiler_token(token) for token in _classes(node))
+
+
+def _walk(node: _Node) -> list[_Node]:
+    found = [node]
+    for child in node.children:
+        if isinstance(child, _Node):
+            found.extend(_walk(child))
+    return found
+
+
+def _find(root: _Node, pred: Callable[[_Node], bool]) -> _Node | None:
+    for node in _walk(root):
+        if pred(node):
+            return node
+    return None
+
+
+def _find_all(root: _Node, pred: Callable[[_Node], bool]) -> list[_Node]:
+    return [node for node in _walk(root) if pred(node)]
+
+
+def _text_of(node: _Node | str, *, skip_chrome: bool = True) -> str:
+    if isinstance(node, str):
+        return node
+    if skip_chrome and node.tag != "document" and _skip_node(node):
+        return ""
+    if node.tag == "br":
+        return "\n"
+    parts: list[str] = []
+    for child in node.children:
+        parts.append(_text_of(child, skip_chrome=skip_chrome))
+    return "".join(parts)
+
+
+def _clean(value: str) -> str:
+    return " ".join(str(value or "").split())
+
+
+def _main_content(root: _Node) -> _Node:
+    checks: tuple[Callable[[_Node], bool], ...] = (
+        lambda node: _ident(node) == "mw-content-text",
+        lambda node: "mw-parser-output" in _classes(node),
+        lambda node: "guide" in _classes(node) or _ident(node) == "guide",
+        lambda node: node.tag == "main",
+        lambda node: node.tag == "article",
+        lambda node: _role(node) == "main",
+        lambda node: node.tag == "body",
+    )
+    for pred in checks:
+        found = _find(root, pred)
+        if found is not None:
+            return found
+    subsections = _find_all(root, lambda node: "subsection" in _classes(node))
+    if subsections:
+        wrapper = _Node("div")
+        wrapper.children = list(subsections)
+        return wrapper
+    return root
+
+
+def _page_title(root: _Node) -> str:
+    og = _find(root, lambda node: node.tag == "meta" and (node.attrs.get("property") or "").lower() == "og:title")
+    heading = _find(root, lambda node: node.tag == "h1")
+    title_node = _find(root, lambda node: node.tag == "title")
+    candidates = [
+        _clean(og.attrs.get("content") or "") if og else "",
+        _clean(_text_of(heading, skip_chrome=False)) if heading else "",
+        _clean(_text_of(title_node, skip_chrome=False)) if title_node else "",
+    ]
+    for raw in candidates:
+        title = _TITLE_TAIL.sub("", raw).strip()
+        if title:
+            return title[:160]
+    return ""
+
+
+def _page_description(root: _Node) -> str:
+    for key, attr in (("name", "description"), ("property", "og:description")):
+        node = _find(root, lambda item, key=key, attr=attr: item.tag == "meta" and (item.attrs.get(key) or "").lower() == attr)
+        if node:
+            text = _clean(node.attrs.get("content") or "")
+            if text:
+                return text[:400]
+    return ""
+
+
+def _cell_text(node: _Node) -> str:
+    return _clean(_text_of(node).replace("\n", " "))
+
+
+def _table_rows(table: _Node) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for node in _walk(table):
+        if node is table or node.tag != "tr" or _skip_node(node):
+            continue
+        cells = [_cell_text(child) for child in node.children if isinstance(child, _Node) and child.tag in {"td", "th"}]
+        if any(cells):
+            rows.append(cells)
+    return rows
+
+
+def _is_layout_table(table: _Node, rows: list[list[str]]) -> bool:
+    classes = _classes(table)
+    if classes & {"navbox", "navbox-inner", "vertical-navbox", "metadata", "ambox", "tmbox"}:
+        return True
+    if not rows:
+        return True
+    filled = [cell for row in rows for cell in row if cell]
+    if len(filled) < 2:
+        return True
+    width = max((len(row) for row in rows), default=0)
+    return width <= 1 and not _is_infobox(table)
+
+
+def _markdown_table(rows: list[list[str]]) -> str:
+    width = max(len(row) for row in rows)
+    padded = [row + [""] * (width - len(row)) for row in rows]
+    header = padded[0]
+    body = padded[1:] or [[""] * width]
+    lines = [
+        "| " + " | ".join(header) + " |",
+        "| " + " | ".join("---" for _ in header) + " |",
+    ]
+    for row in body:
+        lines.append("| " + " | ".join(row) + " |")
+    return "\n".join(lines)
+
+
+def _infobox_lines(node: _Node) -> list[str]:
+    lines: list[str] = []
+    title = _find(node, lambda item: "pi-title" in _classes(item) or item.tag in {"caption", "h2"})
+    if title:
+        label = _clean(_text_of(title))
+        if label:
+            lines.append(label)
+    for item in _find_all(node, lambda child: "pi-data" in _classes(child) or child.tag == "tr"):
+        if item.tag == "tr":
+            headers = [_cell_text(child) for child in item.children if isinstance(child, _Node) and child.tag == "th"]
+            cells = [_cell_text(child) for child in item.children if isinstance(child, _Node) and child.tag == "td"]
+            if headers and cells and headers[0] and cells[0]:
+                lines.append(f"{headers[0]}: {cells[0]}")
+            elif len(cells) >= 2 and cells[0] and cells[1]:
+                lines.append(f"{cells[0]}: {cells[1]}")
+            continue
+        label_node = _find(item, lambda child: "pi-data-label" in _classes(child))
+        value_node = _find(item, lambda child: "pi-data-value" in _classes(child))
+        label = _cell_text(label_node) if label_node else ""
+        value = _cell_text(value_node) if value_node else ""
+        if label and value:
+            lines.append(f"{label}: {value}")
+    seen: set[str] = set()
+    unique: list[str] = []
+    for line in lines:
+        if line not in seen:
+            seen.add(line)
+            unique.append(line)
+    return unique
+
+
+class _Markdown:
+    def __init__(self) -> None:
+        self.blocks: list[str] = []
+        self._list: list[tuple[str, int]] = []
+
+    def add(self, block: str) -> None:
+        text = block.strip("\n")
+        if text:
+            self.blocks.append(text)
+
+    def render(self, node: _Node) -> None:
+        if _skip_node(node) and not _is_infobox(node):
             return
-        if self.in_title:
-            self.title.append(data)
-        elif data:
-            self.parts.append(data)
+        if _is_infobox(node) and (node.tag in {"table", "aside", "div", "section"} or "portable-infobox" in _classes(node)):
+            lines = _infobox_lines(node)
+            if lines:
+                self.add("\n".join(lines))
+            return
+        classes = _classes(node)
+        if node.tag in {"h1", "h2", "h3", "h4", "h5", "h6"} or "subsectiontitle" in classes or "sectiontitle" in classes:
+            level = min(int(node.tag[1]), 3) if node.tag.startswith("h") and node.tag[1:].isdigit() else 2
+            text = _clean(_text_of(node))
+            if text:
+                self.add("#" * level + " " + text)
+            return
+        if node.tag == "pre":
+            code = _text_of(node, skip_chrome=False).strip("\n")
+            if code.strip():
+                self.add("```\n" + code.rstrip() + "\n```")
+            return
+        if node.tag == "table":
+            rows = _table_rows(node)
+            if not _is_layout_table(node, rows):
+                self.add(_markdown_table(rows))
+            return
+        if node.tag in {"ul", "ol"}:
+            self._render_list(node, ordered=node.tag == "ol", depth=0)
+            return
+        if node.tag in {"p", "blockquote", "figcaption", "dd", "dt"}:
+            text = self._inline(node)
+            if text:
+                self.add(text)
+            return
+        if node.tag == "hr":
+            return
+        for child in node.children:
+            if isinstance(child, str):
+                text = _clean(child)
+                if text:
+                    self.add(text)
+            else:
+                self.render(child)
+
+    def _render_list(self, node: _Node, *, ordered: bool, depth: int) -> None:
+        index = 1
+        items: list[str] = []
+        for child in node.children:
+            if not isinstance(child, _Node) or child.tag != "li" or _skip_node(child):
+                continue
+            body_parts: list[str] = []
+            nested: list[_Node] = []
+            for part in child.children:
+                if isinstance(part, _Node) and part.tag in {"ul", "ol"}:
+                    nested.append(part)
+                elif isinstance(part, _Node):
+                    rendered = _Markdown()
+                    rendered.render(part)
+                    body_parts.append(" ".join(rendered.blocks) if rendered.blocks else _clean(_text_of(part)))
+                else:
+                    body_parts.append(part)
+            text = _clean(" ".join(body_parts))
+            mark = f"{index}." if ordered else "-"
+            indent = "  " * depth
+            if text:
+                items.append(f"{indent}{mark} {text}")
+            for nest in nested:
+                nested_md = _Markdown()
+                nested_md._render_list(nest, ordered=nest.tag == "ol", depth=depth + 1)
+                items.extend(nested_md.blocks)
+            index += 1
+        if items:
+            self.add("\n".join(items))
+
+    def _inline(self, node: _Node) -> str:
+        parts: list[str] = []
+        for child in node.children:
+            if isinstance(child, str):
+                parts.append(child)
+                continue
+            if _skip_node(child):
+                continue
+            if child.tag == "br":
+                parts.append("\n")
+            elif child.tag == "code":
+                code = _clean(_text_of(child, skip_chrome=False))
+                if code:
+                    parts.append(f"`{code}`")
+            elif child.tag in {"ul", "ol", "table", "pre"}:
+                nested = _Markdown()
+                nested.render(child)
+                if nested.blocks:
+                    parts.append("\n" + "\n".join(nested.blocks) + "\n")
+            else:
+                parts.append(self._inline(child))
+        joined = "".join(parts)
+        lines = [_clean(line) for line in joined.splitlines()]
+        return "\n".join(line for line in lines if line)
 
 
-def extract_text(page: str, limit: int = MAX_TEXT) -> tuple[str, str]:
-    parser = _Extractor()
+def _hint_terms(*hints: str) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for hint in hints:
+        for word in re.findall(r"[a-z0-9]{3,}", str(hint or "").lower()):
+            if word in _STOP or word in seen:
+                continue
+            seen.add(word)
+            found.append(word)
+    return found
+
+
+def _split_sections(text: str) -> list[tuple[str, str]]:
+    sections: list[tuple[str, str]] = []
+    heading = ""
+    body: list[str] = []
+    for line in text.splitlines():
+        match = _HEADING.match(line)
+        if match:
+            if heading or body:
+                sections.append((heading, "\n".join(body).strip()))
+            heading = line
+            body = []
+        else:
+            body.append(line)
+    if heading or body:
+        sections.append((heading, "\n".join(body).strip()))
+    return sections
+
+
+def _join_section(heading: str, body: str) -> str:
+    if heading and body:
+        return heading + "\n" + body
+    return heading or body
+
+
+def excerpt_text(text: str, limit: int = MAX_TEXT, query: str = "", focus: str = "") -> str:
+    blob = (text or "").strip()
+    if limit <= 0 or len(blob) <= limit:
+        return blob
+    note = "\n\n[Truncated. Remaining sections omitted.]"
+    budget = max(200, limit - len(note))
+    sections = _split_sections(blob)
+    if len(sections) <= 1:
+        cut = blob[:budget].rsplit("\n", 1)[0].strip() or blob[:budget]
+        return cut + note
+    terms = _hint_terms(query, focus)
+    intro_heading, intro_body = sections[0]
+    used = len(_join_section(intro_heading, intro_body))
+    ranked: list[tuple[int, int, str]] = []
+    for index, (heading, body) in enumerate(sections[1:], start=1):
+        block = _join_section(heading, body)
+        haystack = f"{heading}\n{body}".lower()
+        score = 0
+        for term in terms:
+            score += haystack.count(term) * (3 if term in heading.lower() else 1)
+        ranked.append((score, index, block))
+    if terms:
+        ranked.sort(key=lambda item: (-item[0], item[1]))
+    chosen = {0}
+    for score, index, block in ranked:
+        if terms and score <= 0 and used > budget // 3:
+            continue
+        extra = len(block) + 2
+        if used + extra > budget:
+            continue
+        chosen.add(index)
+        used += extra
+    ordered = [_join_section(heading, body) for heading, body in sections]
+    picked = [ordered[index] for index in range(len(ordered)) if index in chosen and ordered[index]]
+    result = "\n\n".join(picked).strip()
+    if len(result) > budget:
+        result = result[:budget].rsplit("\n", 1)[0].strip() or result[:budget]
+    if len(result) < len(blob):
+        return result + note
+    return result[:limit]
+
+
+def extract_text(page: str, limit: int = MAX_TEXT, query: str = "", focus: str = "") -> tuple[str, str]:
+    parser = _TreeParser()
     try:
-        parser.feed(page)
+        parser.feed(page or "")
         parser.close()
     except Exception:
         return "", ""
-    title = " ".join("".join(parser.title).split())[:160]
-    chunks = []
-    for line in "".join(parser.parts).splitlines():
-        cleaned = " ".join(line.split())
-        if len(cleaned) > 1:
-            chunks.append(cleaned)
-    return title, "\n".join(chunks)[:limit]
+    root = parser.root
+    title = _page_title(root)
+    description = _page_description(root)
+    main = _main_content(root)
+    writer = _Markdown()
+    writer.render(main)
+    chunks: list[str] = []
+    if description and description.lower() not in "\n".join(writer.blocks).lower():
+        chunks.append(description)
+    chunks.extend(writer.blocks)
+    text = "\n\n".join(chunk for chunk in chunks if chunk).strip()
+    if not text:
+        fallback = _clean(_text_of(main))
+        text = fallback
+    return title, excerpt_text(text, limit=limit, query=query, focus=focus)
 
 
 class _DuckParser(HTMLParser):
@@ -425,27 +961,29 @@ class WebClient:
             self._remember(cleaned)
         return cleaned
 
-    def fetch_page(self, url: str, now: float | None = None) -> dict[str, str]:
+    def fetch_page(self, url: str, now: float | None = None, query: str = "", focus: str = "") -> dict[str, str]:
         target = str(url or "").strip()
+        hint = " ".join(part for part in (query, focus) if str(part or "").strip())
         if not self.enabled:
             return {"url": target, "title": "", "text": ""}
         stamp = time.time() if now is None else now
         cached = self._read_cache("page", target, stamp)
         if isinstance(cached, dict) and cached.get("text"):
             self._remember([cached])
-            return {"url": target, "title": str(cached.get("title") or ""), "text": str(cached.get("text") or "")}
+            text = excerpt_text(str(cached.get("text") or ""), MAX_TEXT, query=hint)
+            return {"url": target, "title": str(cached.get("title") or ""), "text": text}
         try:
             final, _status, body = self._get_public(target, PAGE_TIMEOUT, MAX_PAGE_BYTES)
         except Exception as exc:
             return {"url": target, "title": "", "text": str(exc)[:200]}
         if not self._robots_allow(final):
             return {"url": final, "title": "", "text": "Skipped. This site's robots.txt disallows automated reading."}
-        title, text = extract_text(body.decode("utf-8", "replace"))
-        page = {"url": final, "title": title, "text": text}
-        if text:
+        title, full = extract_text(body.decode("utf-8", "replace"), limit=CACHE_TEXT)
+        page = {"url": final, "title": title, "text": full}
+        if full:
             self._write_cache("page", target, page, stamp)
             self._remember([page])
-        return page
+        return {"url": final, "title": title, "text": excerpt_text(full, MAX_TEXT, query=hint)}
 
     def auto(self, game: str, question: str, now: float | None = None) -> str:
         """Snippets for a model that cannot call tools. Empty when lookup is off or nothing useful came back."""
@@ -464,7 +1002,15 @@ class WebClient:
             lines.append(f"- {item['title']} — {item['url']}")
             if item.get("snippet"):
                 lines.append(f"  {item['snippet']}")
-        return "\n".join(lines)[:1500]
+        top = str(results[0].get("url") or "")
+        if top.startswith("http"):
+            page = self.fetch_page(top, now=now, query=query)
+            excerpt = str(page.get("text") or "").strip()
+            if excerpt and "robots.txt" not in excerpt and not excerpt.startswith("The site"):
+                title = str(page.get("title") or results[0].get("title") or top)
+                lines.append(f"Excerpt from {title}:")
+                lines.append(excerpt)
+        return "\n".join(lines)[:2200]
 
     def _search_key(self, query: str) -> str:
         provider = self.settings["provider"]
