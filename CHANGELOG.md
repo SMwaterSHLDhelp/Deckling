@@ -6,6 +6,8 @@ Move items from **Unreleased** into a version section before tagging. The releas
 
 ## [Unreleased]
 
+## [0.1.0-rc.23] - 2026-12-21
+
 ### Fixed
 
 - Voice settings always show a Wake word dropdown with hey jarvis, alexa, hey mycroft, and hey rhasspy. The Steam-style Settings overhaul left that picker behind the on/off switch and replaced the old phrase rows with a dropdown that disappeared when the model list was missing. Choosing a phrase now saves it, and listening restarts with the new model, microphone, or sensitivity.
