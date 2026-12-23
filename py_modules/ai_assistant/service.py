@@ -220,7 +220,7 @@ class AssistantService:
         self._capture_lock = threading.Lock()
         self._game: dict[str, Any] = {}
         self._game_known = False
-        self.input = InputController()
+        self.input = InputController(log=self.host.info)
         try:
             self.input.configure(normalize_input(self.store.load_config().get("input")))
         except (OSError, ValueError):
