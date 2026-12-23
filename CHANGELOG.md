@@ -6,9 +6,11 @@ Move items from **Unreleased** into a version section before tagging. The releas
 
 ## [Unreleased]
 
+## [0.1.0-rc.26] - 2026-12-23
+
 ### Fixed
 
-- Game control recovers when llama.cpp returns HTTP 500 `Failed to parse tool call arguments as JSON` for Qwen output such as `"actions":[ty...`. rc.25 retried with the same OpenAI `tools` parser, then dropped `tools`, but a malformed tool call already stored in history made every later request 500 in llama.cpp `func_args_not_string`, including the fallback. Deckling now repairs unquoted arguments, stores only valid JSON, retries with `parse_tool_calls: false`, and still executes `game_input`. The tool schema uses flat fields plus a `sequence` string so `qwen4-35b-a3b` is not pushed into nested `actions` arrays. The virtual Xbox pad waits briefly after it is created so Steam Input can see the first press, and Diagnostics logs each executed `game_input`.
+- Game control recovers when llama.cpp returns HTTP 500 `Failed to parse tool call arguments as JSON` for Qwen output such as `"actions":[ty...`. rc.25 retried with the same OpenAI `tools` parser, then dropped `tools`, but a malformed tool call already stored in history made every later request 500 in llama.cpp `func_args_not_string`, including the fallback. Deckling now repairs unquoted arguments, stores only valid JSON, retries with `parse_tool_calls: false`, and still executes `game_input`. The tool schema uses flat fields plus a `sequence` string so `qwen4-35b-a3b` is not pushed into nested `actions` arrays. The virtual Xbox pad waits briefly after it is created so Steam Input can see the first press, and Diagnostics logs each executed `game_input`. (#37)
 
 ## [0.1.0-rc.25] - 2026-12-23
 
