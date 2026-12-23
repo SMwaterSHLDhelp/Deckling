@@ -44,9 +44,9 @@ _SCREEN_HINT = (
 _INPUT_HINT = (
     "You CAN simulate controller inputs on a virtual Steam Deck controller. "
     "Call game_input to press buttons, tap the D-pad, move sticks, pull triggers, wait, or run a short combo. "
-    "Send valid JSON only: quote every key and every string. "
+    "Prefer a flat object or a simple sequence string. Quote every key and every string. "
     'One button: {"type":"press","button":"a"} '
-    'Short combo: {"actions":[{"type":"press","button":"a"},{"type":"wait","ms":200},{"type":"dpad","direction":"up"}]} '
+    'Short combo: {"sequence":"press a; wait 200; dpad up"} '
     "Buttons are a, b, x, y, lb, rb, start, back, ls, rs. "
     "Use short actions, then look_at_screen again when you need to see the result. "
     "Release held buttons when a move is done. Stop if the person asks you to stop."
@@ -60,7 +60,7 @@ _TOOL_JSON_RETRY = (
     "The last tool call was not valid JSON, so it was not run. "
     "Call the tool again with a JSON object only. Quote every key and string. "
     'For a controller press use {"type":"press","button":"a"} '
-    'or {"actions":[{"type":"press","button":"a"}]}.'
+    'or {"sequence":"press a"}.'
 )
 _ACTION_TYPES = ["press", "hold", "release", "dpad", "stick", "trigger", "wait", "release_all"]
 _BUTTONS = ["a", "b", "x", "y", "lb", "rb", "start", "back", "ls", "rs"]
@@ -162,27 +162,28 @@ def _game_input_action_properties() -> dict[str, Any]:
 
 
 def _game_input_spec() -> dict[str, Any]:
-    action = {
-        "type": "object",
-        "properties": _game_input_action_properties(),
-        "required": ["type"],
-    }
     properties = _game_input_action_properties()
-    properties["actions"] = {
-        "type": "array",
+    properties["sequence"] = {
+        "type": "string",
         "description": (
-            "Optional sequence of action objects. Each item needs a quoted type. "
-            'Example: [{"type":"press","button":"a"},{"type":"wait","ms":200}]'
+            "Short combo as plain text. Example: press a; wait 200; dpad up. "
+            "Use this instead of a nested actions array."
         ),
-        "items": action,
+    }
+    properties["actions"] = {
+        "type": "string",
+        "description": (
+            "Optional combo. Prefer sequence. A JSON list is still accepted if the model sends one. "
+            'Example: press a; wait 200; dpad up'
+        ),
     }
     return {
         "name": "game_input",
         "description": (
             "Simulate Steam Deck controller input in the running game. "
-            "Send one action as a flat object, or a short actions list. "
+            "Send one action as a flat object, or a short sequence string. "
             'Flat example: {"type":"press","button":"a"}. '
-            'Sequence example: {"actions":[{"type":"press","button":"a"},{"type":"dpad","direction":"up"}]}. '
+            'Sequence example: {"sequence":"press a; wait 200; dpad up"}. '
             "Buttons: a, b, x, y, lb, rb, start, back, ls, rs. "
             "Keyboard and mouse work only when that option is on."
         ),
@@ -278,11 +279,7 @@ def text_tool_calls(blob: str, allowed: set[str] | None = None) -> list[dict[str
                 arguments = function.get("arguments")
         if name not in names:
             continue
-        if isinstance(arguments, str):
-            encoded = arguments or "{}"
-        else:
-            encoded = json.dumps(arguments or {}, ensure_ascii=False)
-        found.append({"id": f"text_{len(found)}", "name": name, "arguments": encoded})
+        found.append({"id": f"text_{len(found)}", "name": name, "arguments": arguments_json(arguments)})
     return found
 
 
@@ -323,18 +320,132 @@ def run_tool(client: WebClient, name: str, arguments: dict[str, Any]) -> str:
     return json.dumps({"error": "Unknown tool"})
 
 
-def _loads(value: Any) -> dict[str, Any]:
-    if isinstance(value, dict):
-        return value
-    try:
-        parsed = json.loads(str(value or "{}"))
-    except json.JSONDecodeError:
-        return {}
+_UNQUOTED_KEY = re.compile(r'([{\[,]\s*)([A-Za-z_][\w]*)\s*:')
+_BARE_VALUE = re.compile(r':\s*([A-Za-z_][\w\-]*)\s*([,}\]])')
+_TRAILING_COMMA = re.compile(r",\s*([}\]])")
+_ARRAY_BODY = re.compile(r"\[([^\[\]]*)\]")
+_LOOSE_FIELD = re.compile(
+    r"""["']?(type|action|button|direction|stick|trigger|sequence|key|x|y|value|hold_ms|ms)["']?\s*[:=]\s*["']?([^,"'\]\}\s]+)""",
+    re.I,
+)
+
+
+def repair_jsonish(raw: str) -> str:
+    """Turn Qwen-style unquoted tool arguments into JSON llama.cpp can parse."""
+    text = str(raw or "").strip()
+    if not text:
+        return "{}"
+    if "'" in text and '"' not in text:
+        text = text.replace("'", '"')
+
+    def wrap_array(match: re.Match[str]) -> str:
+        inner = match.group(1)
+        stripped = inner.lstrip()
+        if not stripped or stripped[0] in "{[\"'0123456789-" or stripped in {"true", "false", "null"}:
+            return match.group(0)
+        if re.match(r"[A-Za-z_][A-Za-z0-9_]*\s*:", stripped):
+            return "[{" + inner + "}]"
+        return match.group(0)
+
+    text = _ARRAY_BODY.sub(wrap_array, text)
+    text = _UNQUOTED_KEY.sub(r'\1"\2":', text)
+
+    def quote_value(match: re.Match[str]) -> str:
+        value = match.group(1)
+        if value in {"true", "false", "null"}:
+            return match.group(0)
+        return ': "' + value + '"' + match.group(2)
+
+    text = _BARE_VALUE.sub(quote_value, text)
+    return _TRAILING_COMMA.sub(r"\1", text)
+
+
+def _coerce_parsed(parsed: Any) -> dict[str, Any]:
     if isinstance(parsed, dict):
         return parsed
     if isinstance(parsed, list):
         return {"actions": parsed}
+    if isinstance(parsed, str) and parsed.strip():
+        return {"sequence": parsed.strip()}
     return {}
+
+
+def _loose_fields(text: str) -> dict[str, Any]:
+    found: dict[str, Any] = {}
+    for match in _LOOSE_FIELD.finditer(text or ""):
+        key = match.group(1).lower()
+        value: Any = match.group(2)
+        if key in {"x", "y", "value"}:
+            try:
+                value = float(value)
+            except ValueError:
+                pass
+        elif key in {"hold_ms", "ms"}:
+            try:
+                value = int(value)
+            except ValueError:
+                pass
+        found[key] = value
+    return found
+
+
+def parse_tool_arguments(value: Any) -> dict[str, Any]:
+    """Parse tool arguments, including the unquoted `actions:[type:...]` Qwen emits."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, list):
+        return {"actions": value}
+    text = str(value or "").strip()
+    if not text:
+        return {}
+    for candidate in (text, repair_jsonish(text)):
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        coerced = _coerce_parsed(parsed)
+        if coerced:
+            return coerced
+    loose = _loose_fields(text)
+    if loose:
+        return loose
+    if not text.startswith("<") and "{" not in text and "[" not in text:
+        return {"sequence": text}
+    return {}
+
+
+def arguments_json(value: Any) -> str:
+    """Always store tool arguments as valid JSON so llama.cpp can replay history."""
+    return json.dumps(parse_tool_arguments(value), ensure_ascii=False)
+
+
+def sanitize_tool_history(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Rewrite malformed tool-call arguments before they are sent back to llama.cpp."""
+    cleaned: list[dict[str, Any]] = []
+    for item in messages:
+        copied = dict(item)
+        calls = copied.get("tool_calls")
+        if isinstance(calls, list):
+            fixed = []
+            for call in calls:
+                if not isinstance(call, dict):
+                    continue
+                entry = dict(call)
+                function = entry.get("function")
+                if isinstance(function, dict):
+                    function = dict(function)
+                    function["arguments"] = arguments_json(function.get("arguments"))
+                    entry["function"] = function
+                elif "arguments" in entry:
+                    entry["arguments"] = arguments_json(entry.get("arguments"))
+                fixed.append(entry)
+            copied["tool_calls"] = fixed
+        cleaned.append(copied)
+    return cleaned
+
+
+def _loads(value: Any) -> dict[str, Any]:
+    return parse_tool_arguments(value)
 
 
 def tool_call_json_failed(error: Any) -> bool:
@@ -493,9 +604,12 @@ def _openai_tools(
     looked_up = False
     parse_retried = False
     tools_enabled = True
+    raw_tool_parse = False
+    llamacpp = provider.get("kind") == "llamacpp"
     for _round in range(max_rounds):
         if cancel.is_set():
             return
+        working = sanitize_tool_history(working)
         body = {
             "model": model,
             "messages": retain_latest_image(working, multiple=keeps_multiple_images(str(provider.get("kind") or ""))),
@@ -503,19 +617,26 @@ def _openai_tools(
         }
         if tools_enabled:
             body["tools"] = tools
+            if llamacpp and raw_tool_parse:
+                # Keep the tool schema in the prompt, but stop llama-server from
+                # 500ing when Qwen emits unquoted actions JSON.
+                body["parse_tool_calls"] = False
         apply_openai_max_tokens(body, provider, model)
         try:
             text, calls, reasoning = yield from _stream_openai(
                 provider, url, body, timeout, cancel, emit=False, notify=notify
             )
         except HttpError as exc:
-            if tools_enabled and tool_call_json_failed(exc):
+            if tool_call_json_failed(exc):
+                working = sanitize_tool_history(working)
                 if not parse_retried:
                     parse_retried = True
+                    raw_tool_parse = True
                     working.append({"role": "user", "content": _TOOL_JSON_RETRY})
                     continue
-                tools_enabled = False
-                continue
+                if tools_enabled:
+                    tools_enabled = False
+                    continue
             raise
         if not calls:
             calls = text_tool_calls(text, allowed) + text_tool_calls(reasoning, allowed)
@@ -543,7 +664,7 @@ def _openai_tools(
                     {
                         "id": call["id"] or f"call_{index}",
                         "type": "function",
-                        "function": {"name": call["name"], "arguments": call["arguments"] or "{}"},
+                        "function": {"name": call["name"], "arguments": arguments_json(call["arguments"])},
                     }
                     for index, call in enumerate(calls)
                 ],
@@ -557,13 +678,36 @@ def _openai_tools(
                 working.append(_openai_shot(image))
     if cancel.is_set():
         return
+    working = sanitize_tool_history(working)
     body = {
         "model": model,
         "messages": retain_latest_image(working, multiple=keeps_multiple_images(str(provider.get("kind") or ""))),
         "stream": True,
     }
+    if llamacpp:
+        body["parse_tool_calls"] = False
     apply_openai_max_tokens(body, provider, model)
-    yield from _stream_openai(provider, url, body, timeout, cancel, notify=notify)
+    try:
+        text, calls, reasoning = yield from _stream_openai(
+            provider, url, body, timeout, cancel, emit=False, notify=notify
+        )
+    except HttpError as exc:
+        if not tool_call_json_failed(exc):
+            raise
+        working = sanitize_tool_history(working)
+        body["messages"] = retain_latest_image(working, multiple=keeps_multiple_images(str(provider.get("kind") or "")))
+        text, calls, reasoning = yield from _stream_openai(
+            provider, url, body, timeout, cancel, emit=False, notify=notify
+        )
+    if not calls:
+        calls = text_tool_calls(text, allowed) + text_tool_calls(reasoning, allowed)
+    if calls:
+        for call in calls:
+            execute(call["name"], _loads(call["arguments"]))
+        return
+    visible = _without_tool_tags(text)
+    if visible:
+        yield visible
 
 
 def _without_tool_tags(text: str) -> str:
@@ -938,11 +1082,13 @@ def _ollama_tools(
         }
         apply_ollama_max_tokens(body, provider, model)
         text, calls, reasoning = _stream_ollama(provider, url, body, cancel)
-        parsed = [
-            {"id": call.get("id") or "", "function": call.get("function") or {}}
-            for call in calls
-            if isinstance(call, dict)
-        ]
+        parsed = []
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            function = dict(call.get("function") or {})
+            function["arguments"] = arguments_json(function.get("arguments"))
+            parsed.append({"id": call.get("id") or "", "function": function})
         if not parsed:
             parsed = [
                 {"id": item["id"], "function": {"name": item["name"], "arguments": item["arguments"]}}

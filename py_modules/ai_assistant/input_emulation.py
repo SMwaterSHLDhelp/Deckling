@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import errno
 import json
+import logging
 import os
+import re
 import struct
 import threading
 import time
@@ -80,6 +82,8 @@ DEFAULT_HOLD_MS = 80
 MAX_HOLD_MS = 3000
 MAX_WAIT_MS = 5000
 MAX_SEQUENCE = 24
+DEVICE_SETTLE_S = 0.4
+_LOG = logging.getLogger("deckling")
 
 BUTTONS = {
     "a": BTN_SOUTH,
@@ -297,10 +301,12 @@ class InputController:
         *,
         sleep: Callable[[float], None] | None = None,
         clock: Callable[[], float] | None = None,
+        log: Callable[..., None] | None = None,
     ) -> None:
         self.backend = backend or UinputBackend()
         self._sleep = sleep or time.sleep
         self._clock = clock or time.monotonic
+        self._log = log
         self._lock = threading.RLock()
         self._settings = default_input_settings()
         self._cancel = threading.Event()
@@ -373,7 +379,10 @@ class InputController:
             return _json_error(str(exc))
         results: list[dict[str, Any]] = []
         try:
+            opened_now = not self.backend.opened()
             self._ensure_open()
+            if opened_now:
+                self._settle()
             with self._lock:
                 self._active = True
             for action in actions:
@@ -386,7 +395,9 @@ class InputController:
                         return _json_error("This turn reached the action limit. Ask again to continue.")
                     self._actions_this_turn += 1
                 results.append(self._run_one(action))
-            return _json_ok({"actions": results, "held": self.public()["held"]})
+            payload = _json_ok({"actions": results, "held": self.public()["held"]})
+            self._info("game_input executed %s", json.dumps(results, ensure_ascii=False)[:300])
+            return payload
         except InputError as exc:
             self._last_error = str(exc)
             self.release_all()
@@ -423,6 +434,20 @@ class InputController:
         if self.backend.opened():
             return
         self.backend.open(keyboard_mouse=self._settings["keyboard_mouse"])
+        self._info("Virtual Xbox controller created")
+
+    def _settle(self) -> None:
+        # Steam Input often misses the first report if it arrives as the pad appears.
+        self._info("Waiting %.1fs for the virtual controller to settle", DEVICE_SETTLE_S)
+        if self._cancel.is_set():
+            raise InputError("AI control was stopped.")
+        self._sleep(DEVICE_SETTLE_S)
+
+    def _info(self, message: str, *args: object) -> None:
+        if self._log:
+            self._log(message, *args)
+            return
+        _LOG.info(message, *args)
 
     def _run_one(self, action: dict[str, Any]) -> dict[str, Any]:
         kind = str(action.get("type") or action.get("action") or "").strip().lower()
@@ -596,11 +621,17 @@ def _normalize_actions(arguments: dict[str, Any]) -> list[dict[str, Any]]:
     if not isinstance(arguments, dict):
         raise InputError("Input actions must be an object.")
     raw = arguments.get("actions")
+    sequence = arguments.get("sequence")
     if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise InputError("actions must be a JSON array of objects.") from exc
+        parsed = _parse_action_text(raw)
+        if parsed is None:
+            raise InputError("actions must be a JSON array, a sequence string, or action objects.")
+        raw = parsed
+    if raw is None and isinstance(sequence, str):
+        parsed = _parse_action_text(sequence)
+        if parsed is None:
+            raise InputError("sequence must be a short combo such as 'press a; wait 200'.")
+        raw = parsed
     if isinstance(raw, dict):
         raw = [raw]
     if isinstance(raw, list):
@@ -621,6 +652,81 @@ def _normalize_actions(arguments: dict[str, Any]) -> list[dict[str, Any]]:
             raise InputError("Each action must be an object.")
         cleaned.append(item)
     return cleaned
+
+
+def _parse_action_text(raw: str) -> list[Any] | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    for candidate in (text, _repair_action_json(text)):
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, list):
+            return parsed
+        if isinstance(parsed, dict):
+            return [parsed]
+    sequence = _parse_sequence(text)
+    return sequence or None
+
+
+def _repair_action_json(text: str) -> str:
+    repaired = text.strip()
+    if "'" in repaired and '"' not in repaired:
+        repaired = repaired.replace("'", '"')
+    repaired = re.sub(r"\[\s*(?=[A-Za-z_][\w]*\s*:)", "[{", repaired)
+
+    def close_wrapped(match: re.Match[str]) -> str:
+        inner = match.group(1)
+        if inner.rstrip().endswith("}"):
+            return match.group(0)
+        return "[{" + inner + "}]"
+
+    repaired = re.sub(r"\[\{([^\[\]]*?)\]", close_wrapped, repaired)
+    repaired = re.sub(r'([{\[,]\s*)([A-Za-z_][\w]*)\s*:', r'\1"\2":', repaired)
+    repaired = re.sub(
+        r':\s*([A-Za-z_][\w\-]*)\s*([,}\]])',
+        lambda match: match.group(0) if match.group(1) in {"true", "false", "null"} else ': "' + match.group(1) + '"' + match.group(2),
+        repaired,
+    )
+    return repaired
+
+
+def _parse_sequence(text: str) -> list[dict[str, Any]]:
+    actions: list[dict[str, Any]] = []
+    for part in re.split(r"[;\n]+", text):
+        tokens = [token for token in re.split(r"[\s,]+", part.strip().lower()) if token]
+        if not tokens:
+            continue
+        head = tokens[0]
+        rest = tokens[1:]
+        if head in {"press", "tap", "hold", "release"} and rest:
+            actions.append({"type": "press" if head == "tap" else head, "button": rest[0]})
+            continue
+        if head in BUTTONS:
+            actions.append({"type": "press", "button": head})
+            continue
+        if head in {"dpad", "hat"} and rest:
+            actions.append({"type": "dpad", "direction": rest[0]})
+            continue
+        if head in DPAD:
+            actions.append({"type": "dpad", "direction": head})
+            continue
+        if head == "wait":
+            wait_ms = 200
+            if rest:
+                try:
+                    wait_ms = int(rest[0])
+                except ValueError:
+                    wait_ms = 200
+            actions.append({"type": "wait", "ms": wait_ms})
+            continue
+        if head in {"release_all", "reset"}:
+            actions.append({"type": "release_all"})
+            continue
+        return []
+    return actions
 
 
 def _button_code(action: dict[str, Any]) -> int:

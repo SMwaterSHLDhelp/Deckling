@@ -39,6 +39,22 @@ def test_input_is_off_by_default_and_refuses_actions() -> None:
     assert fake.opened() is False
 
 
+def test_first_open_settles_before_button_events() -> None:
+    slept: list[float] = []
+    fake = FakeBackend()
+    pad = InputController(fake, sleep=slept.append)
+    pad.configure({"enabled": True})
+    pressed = json.loads(pad.run({"type": "press", "button": "a", "hold_ms": 10}))
+    assert pressed["ok"] is True
+    assert slept[0] >= 0.4
+    keys = [event for event in fake.events if event[1] == EV_KEY and event[2] == BTN_SOUTH]
+    assert keys[0][3] == 1
+    slept.clear()
+    pad.run({"type": "press", "button": "a", "hold_ms": 10})
+    assert all(value < 0.4 for value in slept)
+    pad.shutdown()
+
+
 def test_enabled_press_hold_and_release() -> None:
     pad, fake = _controller()
     pad.configure({"enabled": True})
@@ -150,6 +166,10 @@ def test_stop_during_hold_releases() -> None:
     worker = threading.Thread(target=lambda: pad.run({"type": "press", "button": "a", "hold_ms": 1500}))
     worker.start()
     assert started.wait(1)
+    for _ in range(40):
+        if any(event[1] == EV_KEY and event[2] == BTN_SOUTH and event[3] == 1 for event in fake.events):
+            break
+        time.sleep(0.05)
     pad.stop("Stopped.")
     worker.join(2)
     assert pad.public()["held"] == 0
