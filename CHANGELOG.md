@@ -6,6 +6,10 @@ Move items from **Unreleased** into a version section before tagging. The releas
 
 ## [Unreleased]
 
+### Fixed
+
+- Game control tells the model it can simulate controller inputs, and `game_input` now uses a strict JSON schema with enums and a quoted example. Local models such as `qwen4-35b-a3b` on llama.cpp were emitting `"actions":[ty...` because each `actions` item was an untyped object, and llama-server then failed the chat with HTTP 500 `Failed to parse tool call arguments as JSON`. Qwen XML tool calls can press the virtual pad, and a parse failure retries once with a JSON hint before falling back instead of showing the raw 500 body.
+
 ## [0.1.0-rc.24] - 2026-12-21
 
 ### Fixed
