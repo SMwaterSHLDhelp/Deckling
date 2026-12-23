@@ -10,6 +10,13 @@ assert.equal(api.includes('"test_provider", false, PROBE_MS'), true);
 assert.equal(api.includes('"list_models", false, PROBE_MS'), true);
 assert.equal(api.includes('"detect_vision", false, PROBE_MS'), true);
 assert.equal(api.includes('"health", true, CALL_MS, false'), true);
+assert.equal(api.includes('"set_game_context", true'), true);
+assert.equal(api.includes('"set_hearing_activity", true'), true);
+assert.equal(api.includes("recentlyAnswered"), true);
+assert.equal(api.includes("noteReply"), true);
+
+const hearing = readFileSync(new URL("../src/settings/HearingSection.tsx", import.meta.url), "utf8");
+assert.equal(hearing.includes("if (pending)"), true);
 
 const page = readFileSync(new URL("../src/settings/SettingsPage.tsx", import.meta.url), "utf8");
 assert.equal(page.includes("function backendUnreachable"), true);

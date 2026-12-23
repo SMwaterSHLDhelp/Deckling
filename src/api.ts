@@ -30,6 +30,9 @@ const CALL_MS = 15000;
 // for several models. Those probes must outlive the backend HTTP timeouts.
 const PROBE_MS = 90000;
 const HEALTH_PROBE_MS = 4000;
+// If any RPC answered this recently, a later timeout is a slow call, not a dead process.
+const LIVE_MS = 20000;
+let lastReplyAt = 0;
 
 // Decky's websocket has no timeout of its own. This fires when the Python
 // process never opened its socket (it exited during import) or never replied.
@@ -69,7 +72,20 @@ function failedResult(result: unknown): result is OkResult {
 
 const healthCall = callable<[], OkResult & { version?: string; traceback?: string }>("health");
 
+function noteReply(): void {
+  lastReplyAt = Date.now();
+}
+
+function recentlyAnswered(): boolean {
+  return lastReplyAt > 0 && Date.now() - lastReplyAt < LIVE_MS;
+}
+
 async function backendAnswered(): Promise<boolean> {
+  // Diagnostics or get_state can succeed while a heartbeat is still waiting.
+  // That is proof the process is alive, even if health is briefly queued.
+  if (recentlyAnswered()) {
+    return true;
+  }
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     await Promise.race([
@@ -80,9 +96,10 @@ async function backendAnswered(): Promise<boolean> {
         }, HEALTH_PROBE_MS);
       }),
     ]);
+    noteReply();
     return true;
   } catch {
-    return false;
+    return recentlyAnswered();
   } finally {
     if (timer !== undefined) {
       clearTimeout(timer);
@@ -108,6 +125,7 @@ function deckyCall<A extends unknown[], R>(
           }, timeoutMs);
         }),
       ]);
+      noteReply();
       if (!quiet && failedResult(result)) {
         reportCallFailure(result.error || `${name} failed`);
       }
@@ -198,7 +216,7 @@ export const saveVoice = deckyCall<[settings: Partial<VoiceSettings>], OkResult 
 export const setGameContext = deckyCall<
   [snapshot: Record<string, unknown>],
   SessionResult & { game?: NowPlaying | null; suggestions?: string[]; context?: ContextSettings; notice?: string }
->("set_game_context");
+>("set_game_context", true);
 export const saveContext = deckyCall<
   [settings: Partial<ContextSettings>],
   OkResult & { context?: ContextSettings; game?: NowPlaying | null; suggestions?: string[] }
@@ -225,7 +243,7 @@ export const stopListening = deckyCall<[], OkResult & { hearing?: HearingSetting
 export const setHearingActivity = deckyCall<
   [gameRunning: boolean, sleeping: boolean],
   OkResult & { hearing?: HearingSettings }
->("set_hearing_activity");
+>("set_hearing_activity", true);
 export const testVoice = deckyCall<[], OkResult & { voice?: VoiceSettings; warning?: string }>("test_voice");
 export const stopSpeaking = deckyCall<[], OkResult>("stop_speaking");
 export const retryKitten = deckyCall<[], OkResult & { voice?: VoiceSettings }>("retry_kitten");
