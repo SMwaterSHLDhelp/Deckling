@@ -37,7 +37,7 @@ from .vision import (
 )
 from .voice import SPOKEN_STYLE, VoiceEngine
 from .web import WebClient, normalize_web, public_web
-from .web_chat import TOOL_KINDS, GameInput, ScreenCapture, ToolsUnsupported, iter_with_tools
+from .web_chat import TOOL_KINDS, GameInput, ScreenCapture, ToolsUnsupported, input_system_note, iter_with_tools
 
 EVENT = "deckling_event"
 _GAME_NAME_LIMIT = 120
@@ -876,6 +876,17 @@ class AssistantService:
             return False
         return True
 
+    def _with_input_note(self, prompt: str, provider: dict[str, Any], offer_input: bool) -> str:
+        if provider.get("kind") not in TOOL_KINDS:
+            return prompt
+        note = input_system_note(enabled=offer_input)
+        if note in (prompt or ""):
+            return prompt
+        base = (prompt or "").rstrip()
+        if not base:
+            return note
+        return base + "\n\n" + note
+
     def _offer_screen_tool(self, provider: dict[str, Any], chosen: str) -> bool:
         if not bool(normalize_voice(self.store.load_config().get("voice"))["screen_capture"]):
             return False
@@ -1253,6 +1264,8 @@ class AssistantService:
             if self._game_known:
                 history = outgoing_history(history, self._name_for_request(""))
                 self._restamp_playing(session_id, history)
+            offer_input = self._offer_input_tool(provider)
+            prompt = self._with_input_note(prompt, provider, offer_input)
             messages = providers.prepare_messages(provider, history, prompt)
             meta["session_id"] = str(current.get("claude_session_id") or "")
             self.host.info("Chat started kind=%s model=%s screen=%s", provider.get("kind"), chosen, bool(image))
@@ -1272,7 +1285,6 @@ class AssistantService:
                 streamed = False
                 try:
                     offer_screen = (not image) and self._offer_screen_tool(provider, chosen)
-                    offer_input = self._offer_input_tool(provider)
                     play = offer_input and wants_play(question)
 
                     def _announce(message: str) -> None:
@@ -1293,7 +1305,10 @@ class AssistantService:
                         rounds = max(3, int(self.input.public().get("max_loop_steps") or 8))
                     elif offer_input:
                         rounds = 5
-                    if (web_client.enabled or screen is not None or pad is not None) and not image and kind_name in TOOL_KINDS:
+                    use_tools = (web_client.enabled or screen is not None or pad is not None) and kind_name in TOOL_KINDS
+                    if image and pad is None:
+                        use_tools = False
+                    if use_tools:
                         try:
                             for delta in iter_with_tools(
                                 provider,
@@ -1307,6 +1322,8 @@ class AssistantService:
                                 pad,
                                 rounds,
                                 play,
+                                image,
+                                not offer_input,
                             ):
                                 if cancel.is_set():
                                     break
