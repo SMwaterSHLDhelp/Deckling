@@ -8,6 +8,7 @@ Xbox-style pad. Missing device nodes and permission errors become status text.
 from __future__ import annotations
 
 import errno
+import json
 import os
 import struct
 import threading
@@ -594,10 +595,20 @@ class InputController:
 def _normalize_actions(arguments: dict[str, Any]) -> list[dict[str, Any]]:
     if not isinstance(arguments, dict):
         raise InputError("Input actions must be an object.")
-    if isinstance(arguments.get("actions"), list):
-        actions = arguments["actions"]
+    raw = arguments.get("actions")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise InputError("actions must be a JSON array of objects.") from exc
+    if isinstance(raw, dict):
+        raw = [raw]
+    if isinstance(raw, list):
+        actions = raw
     elif arguments.get("type") or arguments.get("action"):
         actions = [arguments]
+    elif arguments.get("button"):
+        actions = [{**arguments, "type": "press"}]
     else:
         raise InputError("Send type plus button, or an actions list.")
     if not actions:
@@ -694,14 +705,10 @@ def _clamp_int(raw: Any, low: int, high: int, default: int) -> int:
 
 
 def _json_ok(payload: dict[str, Any]) -> str:
-    import json
-
     return json.dumps({"ok": True, **payload}, ensure_ascii=False)[:4000]
 
 
 def _json_error(message: str) -> str:
-    import json
-
     return json.dumps({"ok": False, "error": message}, ensure_ascii=False)
 
 

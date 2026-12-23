@@ -42,8 +42,13 @@ _SCREEN_HINT = (
     "The app shows a Taking photo banner before it captures, so the shot is never silent."
 )
 _INPUT_HINT = (
-    "You can call game_input to press buttons on a virtual Steam Deck controller. "
-    "Use short actions: press A, tap the D-pad, move a stick, wait, then look_at_screen again. "
+    "You CAN simulate controller inputs on a virtual Steam Deck controller. "
+    "Call game_input to press buttons, tap the D-pad, move sticks, pull triggers, wait, or run a short combo. "
+    "Send valid JSON only: quote every key and every string. "
+    'One button: {"type":"press","button":"a"} '
+    'Short combo: {"actions":[{"type":"press","button":"a"},{"type":"wait","ms":200},{"type":"dpad","direction":"up"}]} '
+    "Buttons are a, b, x, y, lb, rb, start, back, ls, rs. "
+    "Use short actions, then look_at_screen again when you need to see the result. "
     "Release held buttons when a move is done. Stop if the person asks you to stop."
 )
 _PLAY_HINT = (
@@ -51,6 +56,15 @@ _PLAY_HINT = (
     "and keep going until the goal is done, the step limit is reached, or they stop you. "
     "Say when you are done. Do not hold buttons across turns."
 )
+_TOOL_JSON_RETRY = (
+    "The last tool call was not valid JSON, so it was not run. "
+    "Call the tool again with a JSON object only. Quote every key and string. "
+    'For a controller press use {"type":"press","button":"a"} '
+    'or {"actions":[{"type":"press","button":"a"}]}.'
+)
+_ACTION_TYPES = ["press", "hold", "release", "dpad", "stick", "trigger", "wait", "release_all"]
+_BUTTONS = ["a", "b", "x", "y", "lb", "rb", "start", "back", "ls", "rs"]
+_DPAD = ["up", "down", "left", "right", "upleft", "upright", "downleft", "downright", "neutral"]
 
 Executor = Callable[[str, dict[str, Any]], str]
 Status = Callable[[str], None]
@@ -108,35 +122,76 @@ def tool_spec(*, include_web: bool = True, include_screen: bool = False, include
             }
         )
     if include_input:
-        specs.append(
-            {
-                "name": "game_input",
-                "description": (
-                    "Send controller actions to the running game. "
-                    "Each action has a type: press, hold, release, dpad, stick, trigger, wait, or release_all. "
-                    "Buttons are a, b, x, y, lb, rb, start, back, ls, rs. "
-                    "A sequence can include several actions. Keyboard and mouse work only when that option is on."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "type": {"type": "string"},
-                        "button": {"type": "string"},
-                        "direction": {"type": "string"},
-                        "stick": {"type": "string"},
-                        "trigger": {"type": "string"},
-                        "x": {"type": "number"},
-                        "y": {"type": "number"},
-                        "value": {"type": "number"},
-                        "hold_ms": {"type": "integer"},
-                        "ms": {"type": "integer"},
-                        "actions": {"type": "array", "items": {"type": "object"}},
-                    },
-                    "required": [],
-                },
-            }
-        )
+        specs.append(_game_input_spec())
     return specs
+
+
+def _game_input_action_properties() -> dict[str, Any]:
+    return {
+        "type": {
+            "type": "string",
+            "enum": list(_ACTION_TYPES),
+            "description": "Action kind. Use press for a tap.",
+        },
+        "button": {
+            "type": "string",
+            "enum": list(_BUTTONS),
+            "description": "Controller button for press, hold, or release.",
+        },
+        "direction": {
+            "type": "string",
+            "enum": list(_DPAD),
+            "description": "D-pad direction when type is dpad.",
+        },
+        "stick": {
+            "type": "string",
+            "enum": ["left", "right"],
+            "description": "Which stick to move when type is stick.",
+        },
+        "trigger": {
+            "type": "string",
+            "enum": ["left", "right"],
+            "description": "Which trigger to pull when type is trigger.",
+        },
+        "x": {"type": "number", "description": "Stick X from -1 to 1."},
+        "y": {"type": "number", "description": "Stick Y from -1 to 1."},
+        "value": {"type": "number", "description": "Trigger amount from 0 to 1."},
+        "hold_ms": {"type": "integer", "description": "How long to hold, in milliseconds."},
+        "ms": {"type": "integer", "description": "Wait time in milliseconds when type is wait."},
+    }
+
+
+def _game_input_spec() -> dict[str, Any]:
+    action = {
+        "type": "object",
+        "properties": _game_input_action_properties(),
+        "required": ["type"],
+    }
+    properties = _game_input_action_properties()
+    properties["actions"] = {
+        "type": "array",
+        "description": (
+            "Optional sequence of action objects. Each item needs a quoted type. "
+            'Example: [{"type":"press","button":"a"},{"type":"wait","ms":200}]'
+        ),
+        "items": action,
+    }
+    return {
+        "name": "game_input",
+        "description": (
+            "Simulate Steam Deck controller input in the running game. "
+            "Send one action as a flat object, or a short actions list. "
+            'Flat example: {"type":"press","button":"a"}. '
+            'Sequence example: {"actions":[{"type":"press","button":"a"},{"type":"dpad","direction":"up"}]}. '
+            "Buttons: a, b, x, y, lb, rb, start, back, ls, rs. "
+            "Keyboard and mouse work only when that option is on."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": properties,
+            "required": [],
+        },
+    }
 
 
 class ScreenCapture:
@@ -275,7 +330,19 @@ def _loads(value: Any) -> dict[str, Any]:
         parsed = json.loads(str(value or "{}"))
     except json.JSONDecodeError:
         return {}
-    return parsed if isinstance(parsed, dict) else {}
+    if isinstance(parsed, dict):
+        return parsed
+    if isinstance(parsed, list):
+        return {"actions": parsed}
+    return {}
+
+
+def tool_call_json_failed(error: Any) -> bool:
+    """llama.cpp returns HTTP 500 when the model emits invalid tool-call JSON."""
+    text = str(error or "").lower()
+    return "failed to parse tool call arguments as json" in text or (
+        "parse tool call" in text and "json" in text and "syntax error" in text
+    )
 
 
 def _with_hint(
@@ -424,6 +491,8 @@ def _openai_tools(
     url = join_url(_openai_root(provider), "chat/completions")
     timeout = 300 if provider.get("kind") == "xai" else 120
     looked_up = False
+    parse_retried = False
+    tools_enabled = True
     for _round in range(max_rounds):
         if cancel.is_set():
             return
@@ -431,12 +500,23 @@ def _openai_tools(
             "model": model,
             "messages": retain_latest_image(working, multiple=keeps_multiple_images(str(provider.get("kind") or ""))),
             "stream": True,
-            "tools": tools,
         }
+        if tools_enabled:
+            body["tools"] = tools
         apply_openai_max_tokens(body, provider, model)
-        text, calls, reasoning = yield from _stream_openai(
-            provider, url, body, timeout, cancel, emit=False, notify=notify
-        )
+        try:
+            text, calls, reasoning = yield from _stream_openai(
+                provider, url, body, timeout, cancel, emit=False, notify=notify
+            )
+        except HttpError as exc:
+            if tools_enabled and tool_call_json_failed(exc):
+                if not parse_retried:
+                    parse_retried = True
+                    working.append({"role": "user", "content": _TOOL_JSON_RETRY})
+                    continue
+                tools_enabled = False
+                continue
+            raise
         if not calls:
             calls = text_tool_calls(text, allowed) + text_tool_calls(reasoning, allowed)
         if include_web and not calls and not looked_up and wants_lookup(f"{text}\n{reasoning}"):
@@ -549,6 +629,8 @@ def _stream_openai(
             error = event.get("error")
             if error:
                 message = error.get("message") if isinstance(error, dict) else error
+                if tool_call_json_failed(message):
+                    raise HttpError(500, str(message)[:400])
                 if "tool" in str(message).lower() or "function" in str(message).lower():
                     raise ToolsUnsupported(str(message))
                 raise HttpError(400, str(message)[:400])
