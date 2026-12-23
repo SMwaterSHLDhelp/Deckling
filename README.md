@@ -303,7 +303,7 @@ This is off until you turn it on. Open Settings, then **Game control**, and read
 
 The backend creates a virtual Xbox-style pad through Linux `uinput`. Buttons, D-pad, sticks, triggers, timed presses, holds, and short sequences are supported. Keyboard and mouse stay off unless you turn that option on. If `/dev/uinput` is missing or not writable, Game control shows that error and no device is created.
 
-When game control is on and the model can call tools, it gets a `game_input` action. Pair that with **Look at my screen** so it can see the game and act. Asking it to play the game starts a bounded loop, limited by **Play loop steps** and **Actions per turn**. A red banner stays on screen while the AI is controlling the game. **Stop AI Control**, Steam + B, moving your own controller, switching games, **Stop**, or unloading the plugin cancels the loop and releases every held button.
+When game control is on and the model can call tools, chat, voice, and Look at my screen tell it that it can simulate controller input by calling `game_input`. Pair that with **Look at my screen** so it can see the game and act. When game control is off, the model is told to ask you to turn Game control on in Settings. Asking it to play the game starts a bounded loop, limited by **Play loop steps** and **Actions per turn**. A red banner stays on screen while the AI is controlling the game. **Stop AI Control**, Steam + B, moving your own controller, switching games, **Stop**, or unloading the plugin cancels the loop and releases every held button.
 
 ## Privacy
 

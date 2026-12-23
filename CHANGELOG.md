@@ -6,6 +6,10 @@ Move items from **Unreleased** into a version section before tagging. The releas
 
 ## [Unreleased]
 
+### Fixed
+
+- Chat, voice, and Look at my screen turns tell the model it can simulate Steam Deck controller input by calling `game_input` whenever Game control is on. The tool is included in the provider tool list for llama.cpp, Ollama, OpenAI-compatible, Anthropic, and Gemini. Qwen JSON and XML tool calls (`<function=game_input>`) are executed, including on a Look turn that already has a screenshot. When Game control is off, the tool stays hidden and the prompt tells the model to ask the person to turn Game control on in Settings.
+
 ## [0.1.0-rc.24] - 2026-12-21
 
 ### Fixed
