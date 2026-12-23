@@ -38,7 +38,7 @@ import { VoiceSection } from "./VoiceSection";
 const SEARCH_ORDER = ["duckduckgo", "searxng", "brave", "tavily", "serper"];
 
 function backendUnreachable(message: string): boolean {
-  return /backend not responding|timed out/i.test(message);
+  return /backend not responding/i.test(message);
 }
 const SEARCH_LABEL: Record<string, string> = {
   duckduckgo: "DuckDuckGo",
@@ -223,6 +223,9 @@ export function SettingsPage({ layout = "stack" }: { layout?: "stack" | "tabs" }
       setError(message);
     });
     void refreshHealth();
+    const healthTimer = window.setInterval(() => {
+      void refreshHealth();
+    }, 8000);
     void load().then(() => {
       try {
         const kind = sessionStorage.getItem(PRESET_KEY);
@@ -234,7 +237,10 @@ export function SettingsPage({ layout = "stack" }: { layout?: "stack" | "tabs" }
         // sessionStorage can be blocked. The presets on this page still work.
       }
     });
-    return unsubscribe;
+    return () => {
+      unsubscribe();
+      window.clearInterval(healthTimer);
+    };
   }, []);
 
   const openDefaults = () => {

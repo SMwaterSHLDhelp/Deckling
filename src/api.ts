@@ -26,6 +26,13 @@ type SessionResult = OkResult & {
 };
 
 const CALL_MS = 15000;
+// llama.cpp /v1/models is 20s and /props is 8s. Ollama may also call /api/show
+// for several models. Those probes must outlive the backend HTTP timeouts.
+const PROBE_MS = 90000;
+const HEALTH_PROBE_MS = 4000;
+// If any RPC answered this recently, a later timeout is a slow call, not a dead process.
+const LIVE_MS = 20000;
+let lastReplyAt = 0;
 
 // Decky's websocket has no timeout of its own. This fires when the Python
 // process never opened its socket (it exited during import) or never replied.
@@ -63,7 +70,49 @@ function failedResult(result: unknown): result is OkResult {
   return result !== null && typeof result === "object" && "ok" in result && (result as OkResult).ok === false;
 }
 
-function deckyCall<A extends unknown[], R>(name: string, quiet = false): (...args: A) => Promise<R> {
+const healthCall = callable<[], OkResult & { version?: string; traceback?: string }>("health");
+
+function noteReply(): void {
+  lastReplyAt = Date.now();
+}
+
+function recentlyAnswered(): boolean {
+  return lastReplyAt > 0 && Date.now() - lastReplyAt < LIVE_MS;
+}
+
+async function backendAnswered(): Promise<boolean> {
+  // Diagnostics or get_state can succeed while a heartbeat is still waiting.
+  // That is proof the process is alive, even if health is briefly queued.
+  if (recentlyAnswered()) {
+    return true;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      healthCall(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(BACKEND_DOWN));
+        }, HEALTH_PROBE_MS);
+      }),
+    ]);
+    noteReply();
+    return true;
+  } catch {
+    return recentlyAnswered();
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+function deckyCall<A extends unknown[], R>(
+  name: string,
+  quiet = false,
+  timeoutMs = CALL_MS,
+  probeOnTimeout = true,
+): (...args: A) => Promise<R> {
   const fn = callable<A, R>(name);
   return async (...args: A) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -73,15 +122,21 @@ function deckyCall<A extends unknown[], R>(name: string, quiet = false): (...arg
         new Promise<R>((_resolve, reject) => {
           timer = setTimeout(() => {
             reject(new Error(BACKEND_DOWN));
-          }, CALL_MS);
+          }, timeoutMs);
         }),
       ]);
+      noteReply();
       if (!quiet && failedResult(result)) {
         reportCallFailure(result.error || `${name} failed`);
       }
       return result;
     } catch (err) {
-      const message = err instanceof Error && err.message ? err.message : `${name} failed`;
+      let message = err instanceof Error && err.message ? err.message : `${name} failed`;
+      if (message === BACKEND_DOWN && probeOnTimeout && (await backendAnswered())) {
+        // The process answered health, so this one call was slow. Do not tell
+        // Settings that the backend died and leave a connected provider looking broken.
+        message = `${name} did not finish in time.`;
+      }
       if (!quiet) {
         reportCallFailure(message);
       }
@@ -94,7 +149,7 @@ function deckyCall<A extends unknown[], R>(name: string, quiet = false): (...arg
   };
 }
 
-export const getHealth = deckyCall<[], OkResult & { version?: string; traceback?: string }>("health", true);
+export const getHealth = deckyCall<[], OkResult & { version?: string; traceback?: string }>("health", true, CALL_MS, false);
 export const getDiagnostics = deckyCall<[], OkResult & { version?: string; lines?: string[] }>("diagnostics");
 export const writeDiagnostics = deckyCall<[], OkResult & { path?: string }>("write_diagnostics");
 export const getState = deckyCall<[], AppState & OkResult>("get_state", true);
@@ -126,7 +181,7 @@ export const testProvider = deckyCall<
     status?: number;
     latency_ms?: number;
   }
->("test_provider");
+>("test_provider", false, PROBE_MS);
 export const listModels = deckyCall<
   [providerId: string],
   OkResult & {
@@ -136,15 +191,15 @@ export const listModels = deckyCall<
     vision_modes?: Record<string, string>;
     model_max_tokens?: Record<string, number>;
   }
->("list_models");
+>("list_models", false, PROBE_MS);
 export const setModelVision = deckyCall<
   [providerId: string, model: string, mode: string],
   OkResult & { provider?: PublicProvider; mode?: string; detected?: string; label?: string; sees?: boolean }
->("set_model_vision");
+>("set_model_vision", false, PROBE_MS);
 export const detectVision = deckyCall<
   [providerId: string, model: string],
   OkResult & { mode?: string; detected?: string; label?: string; sees?: boolean }
->("detect_vision");
+>("detect_vision", false, PROBE_MS);
 export const listMics = deckyCall<[], OkResult & { mics?: { name: string; label: string; default?: boolean }[]; selected?: string }>(
   "list_mics",
   true,
@@ -161,7 +216,7 @@ export const saveVoice = deckyCall<[settings: Partial<VoiceSettings>], OkResult 
 export const setGameContext = deckyCall<
   [snapshot: Record<string, unknown>],
   SessionResult & { game?: NowPlaying | null; suggestions?: string[]; context?: ContextSettings; notice?: string }
->("set_game_context");
+>("set_game_context", true);
 export const saveContext = deckyCall<
   [settings: Partial<ContextSettings>],
   OkResult & { context?: ContextSettings; game?: NowPlaying | null; suggestions?: string[] }
@@ -188,7 +243,7 @@ export const stopListening = deckyCall<[], OkResult & { hearing?: HearingSetting
 export const setHearingActivity = deckyCall<
   [gameRunning: boolean, sleeping: boolean],
   OkResult & { hearing?: HearingSettings }
->("set_hearing_activity");
+>("set_hearing_activity", true);
 export const testVoice = deckyCall<[], OkResult & { voice?: VoiceSettings; warning?: string }>("test_voice");
 export const stopSpeaking = deckyCall<[], OkResult>("stop_speaking");
 export const retryKitten = deckyCall<[], OkResult & { voice?: VoiceSettings }>("retry_kitten");
@@ -196,7 +251,7 @@ export const saveLastScreenshot = deckyCall<[], OkResult & { path?: string }>("s
 export const lookAtScreen = deckyCall<
   [providerId: string, model: string, question: string, requestId: string, game: string, imageB64: string, qamHidden: boolean],
   OkResult & { messages?: AppState["messages"]; sessions?: SessionSummary[]; suggestions?: string[]; vision?: boolean }
->("look_at_screen");
+>("look_at_screen", false, PROBE_MS);
 export const startOAuth = deckyCall<
   [providerId: string, flow: string],
   OkResult & { status?: string; message?: string; user_code?: string; verification_url?: string }
