@@ -113,6 +113,10 @@ def test_ui_names_a_dead_backend_and_the_log_path() -> None:
     assert "journalctl -u plugin_loader" in api
     page = (root / "src" / "settings" / "SettingsPage.tsx").read_text(encoding="utf-8")
     assert "backendUnreachable" in page
+    assert "backend not responding|timed out" not in page
+    assert "did not finish in time" in api
+    assert '"set_hearing_activity", true' in api
+    assert '"set_game_context", true' in api
     assert "Hide details" in page
     assert ".slice(0, 15)" in page
 

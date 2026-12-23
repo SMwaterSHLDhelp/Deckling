@@ -89,7 +89,7 @@ def test_output_limit_reads_common_provider_fields() -> None:
     assert output_limit_from_row({"id": "local", "max_output_tokens": 2048}) == 2048
     assert output_limit_from_row({"id": "compat", "max_completion_tokens": 8192}) == 8192
     assert output_limit_from_row({"id": "plain", "max_tokens": 1024}) == 1024
-    assert output_limit_from_row({"id": "llama", "n_ctx": 4096}) == 4096
+    assert output_limit_from_row({"id": "llama", "n_ctx": 4096}) is None
     assert output_limit_from_row({"id": "none"}) is None
     assert output_limit_from_row({"parameters": "num_ctx 2048\nnum_predict 256\n"}) == 256
 
@@ -155,6 +155,18 @@ def test_ollama_show_and_llamacpp_props_supply_limits() -> None:
     with _server(llama) as (port, _calls):
         report = describe_models({"kind": "llamacpp", "base_url": f"http://127.0.0.1:{port}"})
     assert report.limits["qwen-test"] == 768
+
+    def llama_ctx_only(method: str, path: str) -> tuple[int, bytes, str]:
+        if method == "GET" and path == "/v1/models":
+            return 200, json.dumps({"data": [{"id": "qwen-test"}]}).encode(), "application/json"
+        if method == "GET" and path == "/props":
+            payload = {"default_generation_settings": {"n_predict": -1, "n_ctx": 4096}, "n_ctx": 4096}
+            return 200, json.dumps(payload).encode(), "application/json"
+        return 404, b"missing", "text/plain"
+
+    with _server(llama_ctx_only) as (port, _calls):
+        unlimited = describe_models({"kind": "llamacpp", "base_url": f"http://127.0.0.1:{port}"})
+    assert "qwen-test" not in unlimited.limits
 
 
 def test_reported_limit_is_sent_and_missing_limit_is_omitted() -> None:

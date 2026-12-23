@@ -230,6 +230,7 @@ STDERR_READ_LIMIT = 8192
 ERROR_TEXT_LIMIT = 400
 WAKE_FRAME = 1280 * 2
 MIC_SETTLE_S = 0.12
+MIC_LEVEL_WAIT_S = 1.2
 THREAD_CAP_ENV = (
     "OMP_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
@@ -525,6 +526,27 @@ def _read_mic(stream: Any, size: int, halt: threading.Event | None = None) -> by
     if isinstance(chunk, str):
         return chunk.encode("utf-8", "replace")
     return bytes(chunk)
+
+
+def _read_pcm(stream: Any, size: int, timeout: float) -> bytes:
+    """Collect up to ``size`` PCM bytes, or return whatever arrived before ``timeout``."""
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    buf = bytearray()
+    while len(buf) < size:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        piece = _read_mic(stream, size - len(buf))
+        if piece is None:
+            continue
+        if not piece:
+            break
+        buf.extend(piece)
+        fileno = getattr(stream, "fileno", None)
+        if not callable(fileno):
+            # BytesIO and other test streams return immediately. One read is enough.
+            break
+    return bytes(buf)
 
 
 def public_hearing(config: dict[str, Any] | None, phase: str = "off") -> dict[str, Any]:
@@ -1138,14 +1160,16 @@ class HearingEngine:
         }
 
     def mic_level(self) -> dict[str, Any]:
-        source = self._input_source()
         if self._mic_in_use():
+            # The meter polls while Settings is open. Do not run pactl, and do
+            # not open a second capture, while wake listening already owns the mic.
             return {
                 "ok": True,
                 "level": round(min(1.0, self._input_level), 3),
-                "source": source,
+                "source": str(self.public().get("mic_source") or ""),
                 "shared": True,
             }
+        source = self._input_source()
         try:
             argv, env = capture_command(self.which, source=source)
         except RuntimeError as exc:
@@ -1153,7 +1177,7 @@ class HearingEngine:
         proc = self.popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         try:
             assert proc.stdout is not None
-            chunk = proc.stdout.read(RATE * 2 // 5)
+            chunk = _read_pcm(proc.stdout, RATE * 2 // 5, MIC_LEVEL_WAIT_S)
             self._note_level(chunk or b"")
         finally:
             _kill(proc)

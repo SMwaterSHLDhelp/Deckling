@@ -84,12 +84,21 @@ export function HearingSection({
         cancelled = true;
       };
     }
+    let pending = false;
     const timer = window.setInterval(() => {
-      void micLevel().then((result) => {
-        if (result.ok && typeof result.level === "number") {
-          setLevel(result.level);
-        }
-      });
+      if (pending) {
+        return;
+      }
+      pending = true;
+      void micLevel()
+        .then((result) => {
+          if (!cancelled && result.ok && typeof result.level === "number") {
+            setLevel(result.level);
+          }
+        })
+        .finally(() => {
+          pending = false;
+        });
     }, 700);
     return () => {
       cancelled = true;

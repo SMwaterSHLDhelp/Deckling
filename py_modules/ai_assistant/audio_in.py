@@ -102,7 +102,19 @@ def list_input_sources(which: Which, run: Callable[..., Any] | None = None, euid
         argv_prefix = ["runuser", "-u", env.get("USER") or "deck", "--preserve-environment", "--"]
 
     def call(args: list[str]) -> str:
-        completed = runner([*argv_prefix, *args], capture_output=True, text=True, env=env, check=False)
+        try:
+            completed = runner(
+                [*argv_prefix, *args],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+                timeout=2,
+            )
+        except TypeError:
+            completed = runner([*argv_prefix, *args], capture_output=True, text=True, env=env, check=False)
+        except Exception:
+            return ""
         return str(getattr(completed, "stdout", "") or "")
 
     default = call(["pactl", "get-default-source"]).strip()
