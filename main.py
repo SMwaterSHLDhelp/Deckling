@@ -50,6 +50,7 @@ def _write_boot(text: str) -> None:
 
 
 try:
+    import asyncio
     import logging
     import os
     import shutil
@@ -70,6 +71,7 @@ except BaseException:
         _BOOT_TRACE = f"{getattr(_error[0], '__name__', 'Error')}: {_error[1]}"
     _BOOT_ERROR = _BOOT_TRACE.strip().splitlines()[-1] if _BOOT_TRACE.strip() else "Deckling failed to start."
     _write_boot(_BOOT_TRACE or _BOOT_ERROR)
+    asyncio = None  # type: ignore[assignment]
     logging = None  # type: ignore[assignment]
     os = None  # type: ignore[assignment]
     shutil = None  # type: ignore[assignment]
@@ -225,22 +227,22 @@ class Plugin:
         return await self._acall("list_models", provider_id)
 
     async def set_model_vision(self, provider_id: str, model: str, enabled: object) -> dict:
-        return self._call("set_model_vision", provider_id, model, enabled)
+        return await self._tcall("set_model_vision", provider_id, model, enabled)
 
     async def detect_vision(self, provider_id: str, model: str) -> dict:
-        return self._call("detect_vision", provider_id, model)
+        return await self._tcall("detect_vision", provider_id, model)
 
     async def list_mics(self) -> dict:
-        return self._call("list_mics")
+        return await self._tcall("list_mics")
 
     async def mic_level(self) -> dict:
-        return self._call("mic_level")
+        return await self._tcall("mic_level")
 
     async def test_wake(self) -> dict:
-        return self._call("test_wake")
+        return await self._tcall("test_wake")
 
     async def stop_wake_test(self) -> dict:
-        return self._call("stop_wake_test")
+        return await self._tcall("stop_wake_test")
 
     async def send_message(
         self,
@@ -256,7 +258,7 @@ class Plugin:
         return self._call("cancel_chat", request_id)
 
     async def set_game_context(self, snapshot: dict) -> dict:
-        return self._call("set_game_context", snapshot)
+        return await self._tcall("set_game_context", snapshot)
 
     async def save_context(self, settings: dict) -> dict:
         return self._call("save_context", settings)
@@ -280,16 +282,16 @@ class Plugin:
         return await self._acall("test_screen")
 
     async def save_hearing(self, settings: dict) -> dict:
-        return self._call("save_hearing", settings)
+        return await self._tcall("save_hearing", settings)
 
     async def push_to_talk(self) -> dict:
         return self._call("push_to_talk")
 
     async def stop_listening(self) -> dict:
-        return self._call("stop_listening")
+        return await self._tcall("stop_listening")
 
     async def set_hearing_activity(self, game_running: bool, sleeping: bool) -> dict:
-        return self._call("set_hearing_activity", game_running, sleeping)
+        return await self._tcall("set_hearing_activity", game_running, sleeping)
 
     async def save_voice(self, settings: dict) -> dict:
         return self._call("save_voice", settings)
@@ -313,7 +315,7 @@ class Plugin:
         image_b64: str,
         qam_hidden: bool,
     ) -> dict:
-        return self._call(
+        return await self._acall(
             "look_at_screen",
             provider_id,
             model,
@@ -362,6 +364,18 @@ class Plugin:
             return blocked
         try:
             return await getattr(self.service, name)(*args)
+        except Exception as exc:  # noqa: BLE001 - returned to the UI, never logged raw
+            decky.logger.warning("%s failed: %s", name, redact(str(exc)))
+            return {"ok": False, "error": redact(str(exc))}
+
+    async def _tcall(self, name: str, *args):  # type: ignore[no-untyped-def]
+        # These methods do HTTP, subprocess, or thread joins. Running them on the
+        # Decky event loop stalls health and every other RPC until they finish.
+        blocked = self._blocked()
+        if blocked:
+            return blocked
+        try:
+            return await asyncio.to_thread(getattr(self.service, name), *args)
         except Exception as exc:  # noqa: BLE001 - returned to the UI, never logged raw
             decky.logger.warning("%s failed: %s", name, redact(str(exc)))
             return {"ok": False, "error": redact(str(exc))}

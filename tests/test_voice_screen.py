@@ -433,7 +433,9 @@ def test_text_only_model_offers_a_switch_without_capturing(tmp_path) -> None:
             }
         )
         service.screen_grabbers = [lambda _context: grabbed.append("grab") or encode_png(_rgb(2, 2), 2, 2)]
-        result = service.look_at_screen(saved["provider"]["id"], "llama3:latest", "what am I looking at", "req", "Hades", "", True)
+        result = asyncio.run(
+            service.look_at_screen(saved["provider"]["id"], "llama3:latest", "what am I looking at", "req", "Hades", "", True)
+        )
     finally:
         server.shutdown()
     assert result["ok"] is False
@@ -487,7 +489,7 @@ def test_screen_look_sends_jpeg_vision_and_does_not_store_it(tmp_path) -> None:
         service.save_voice({"voice_enabled": True})
 
         async def run() -> None:
-            result = service.look_at_screen(
+            result = await service.look_at_screen(
                 saved["provider"]["id"],
                 "gpt-4o",
                 "how do I do this",
@@ -530,11 +532,11 @@ def test_screen_look_sends_jpeg_vision_and_does_not_store_it(tmp_path) -> None:
     assert spoken == ["Press the glowing door."]
     assert any(item.get("type") == "toast" and item.get("message") == "Taking photo" for item in host.events)
     assert any(item.get("message") == "Looking at your screen..." and item.get("type") == "toast" for item in host.events)
-    hidden = service.look_at_screen(saved["provider"]["id"], "gpt-4o", "look", "req-2", "", "", False)
+    hidden = asyncio.run(service.look_at_screen(saved["provider"]["id"], "gpt-4o", "look", "req-2", "", "", False))
     assert hidden["ok"] is False
     assert "Quick Access" in hidden["error"]
     service.save_voice({"screen_capture": False})
-    disabled = service.look_at_screen(saved["provider"]["id"], "gpt-4o", "look", "req-3", "", "", True)
+    disabled = asyncio.run(service.look_at_screen(saved["provider"]["id"], "gpt-4o", "look", "req-3", "", "", True))
     assert "turned off" in disabled["error"]
     service.save_voice({"screen_capture": True})
     assert service._last_jpeg

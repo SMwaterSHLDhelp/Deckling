@@ -46,6 +46,7 @@ jobs:
           node --experimental-strip-types scripts/model-picker.test.ts
           node --experimental-strip-types scripts/hearing-settings.test.ts
           node --experimental-strip-types scripts/max-tokens.test.ts
+          node --experimental-strip-types scripts/backend-call.test.ts
 
       - name: Lint and test the backend
         run: |

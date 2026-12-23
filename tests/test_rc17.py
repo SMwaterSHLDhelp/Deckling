@@ -296,11 +296,11 @@ def test_a_stuck_look_does_not_block_the_next_five(tmp_path) -> None:
         provider_id = saved["provider"]["id"]
 
         async def run() -> None:
-            first = service.look_at_screen(provider_id, "gpt-4o", "what am I looking at", "req-0", "Hades", "", True)
+            first = await service.look_at_screen(provider_id, "gpt-4o", "what am I looking at", "req-0", "Hades", "", True)
             assert first["ok"] is True
             await asyncio.sleep(0.15)
             for index in range(1, 5):
-                result = service.look_at_screen(
+                result = await service.look_at_screen(
                     provider_id, "gpt-4o", "what am I looking at", f"req-{index}", "Hades", "", True
                 )
                 assert result["ok"] is True, result

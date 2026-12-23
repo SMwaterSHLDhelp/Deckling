@@ -735,7 +735,7 @@ class AssistantService:
         os.chmod(path, 0o600)
         return {"ok": True, "path": path}
 
-    def look_at_screen(
+    async def look_at_screen(
         self,
         provider_id: str,
         model: str,
@@ -758,8 +758,11 @@ class AssistantService:
             return _fail("Hide the Quick Access Menu before taking the shot.")
         provider = self.store.get_provider(provider_id)
         chosen = str(model or "").strip() or str(provider.get("default_model") or "")
-        if provider.get("kind") == "claude_code" or not self._model_can_see(provider, chosen):
-            return self._text_only(provider, chosen)
+        # Vision metadata can hit llama.cpp /props. Keep that off the Decky loop
+        # so health and Settings calls still answer while the check runs.
+        blocked = await asyncio.to_thread(self._screen_vision_block, provider, chosen)
+        if blocked is not None:
+            return blocked
         question_text = " ".join(str(question or "").split())[:2000] or DEFAULT_QUESTION
         game_name = _about_game(game)
         _, current = self.store.ensure_session()
@@ -780,6 +783,11 @@ class AssistantService:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return {"ok": True, "request_id": request_id}
+
+    def _screen_vision_block(self, provider: dict[str, Any], chosen: str) -> dict[str, Any] | None:
+        if provider.get("kind") == "claude_code" or not self._model_can_see(provider, chosen):
+            return self._text_only(provider, chosen)
+        return None
 
     def _model_can_see(self, provider: dict[str, Any], chosen: str) -> bool:
         overrides = provider.get("vision_override") if isinstance(provider.get("vision_override"), dict) else {}

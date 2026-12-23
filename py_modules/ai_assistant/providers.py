@@ -356,7 +356,9 @@ def output_limit_from_row(row: Any) -> int | None:
         found = _num_predict_from_parameters(params)
         if found:
             return found
-    return _positive_int(row.get("n_ctx"))
+    # n_ctx is the context window, not the output cap. llama.cpp uses -1 for
+    # "no limit", and a missing n_predict must not become max_tokens=n_ctx.
+    return None
 
 
 def reported_max_tokens(provider: dict[str, Any], model: str) -> int | None:
@@ -519,7 +521,7 @@ def _limit_from_llamacpp_props(payload: dict[str, Any] | None) -> int | None:
             found = output_limit_from_row(params)
             if found:
                 return found
-    return _positive_int(payload.get("n_ctx"))
+    return None
 
 
 def _openai_rows(provider: dict[str, Any]) -> tuple[list[str], list[str], dict[str, str], dict[str, int]]:

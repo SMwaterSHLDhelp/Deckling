@@ -6,6 +6,10 @@ Move items from **Unreleased** into a version section before tagging. The releas
 
 ## [Unreleased]
 
+### Fixed
+
+- Settings no longer reports "Backend not responding" after the Providers tab has already loaded. rc.24 could leave llama.cpp showing Connected while a later call missed the frontend's 15 second timer: Test and Refresh models can take longer than that because `/v1/models` waits up to 20 seconds and `/props` waits up to 8, vision detection and Look at my screen ran those HTTP checks on Decky's event loop, the Settings mic meter could block on a silent capture, and any error containing "timed out" flipped the dead-backend banner. Slow provider probes now get a longer timer, blocking work runs off the event loop, a silent mic read gives up, and a timeout is treated as a dead backend only when `health` also fails to answer.
+
 ## [0.1.0-rc.24] - 2026-12-21
 
 ### Fixed
